@@ -326,13 +326,57 @@ pub(crate) async fn handle_worker_events(
                         platform::update_tray_mode(tray_handle.as_ref(), mode);
                     }
                     GuiCommand::OpenSettings => {
+                        let autostart = tokio::task::spawn_blocking(platform::autostart::is_enabled)
+                            .await
+                            .unwrap_or(false);
                         if let Ok(mut lock) = state.lock() {
                             lock.mark_shown(std::time::Instant::now());
                             lock.active_view = ActiveView::Settings;
                             lock.confirm_clear_history = false;
                             let active_p = lock.active_provider.clone();
                             lock.load_provider_settings(&config, &active_p);
+                            lock.settings_autostart = autostart;
                             lock.pending_win32_show = Some(true);
+                            lock.request_repaint();
+                        }
+                    }
+                    GuiCommand::RefreshAutostart => {
+                        let autostart = tokio::task::spawn_blocking(platform::autostart::is_enabled)
+                            .await
+                            .unwrap_or(false);
+                        if let Ok(mut lock) = state.lock() {
+                            lock.settings_autostart = autostart;
+                            lock.autostart_feedback = None;
+                            lock.request_repaint();
+                        }
+                    }
+                    GuiCommand::SetAutostart(enabled) => {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let r = platform::autostart::set_enabled(enabled);
+                            let actual = platform::autostart::is_enabled();
+                            (r, actual)
+                        })
+                        .await;
+                        if let Ok(mut lock) = state.lock() {
+                            match res {
+                                Ok((Ok(()), actual)) => {
+                                    lock.settings_autostart = actual;
+                                    let msg = if actual {
+                                        "已开启开机自动启动（静默启动）"
+                                    } else {
+                                        "已关闭开机自动启动"
+                                    };
+                                    lock.autostart_feedback = Some((true, msg.into()));
+                                }
+                                Ok((Err(err), actual)) => {
+                                    lock.settings_autostart = actual;
+                                    lock.autostart_feedback = Some((false, err));
+                                }
+                                Err(err) => {
+                                    lock.autostart_feedback =
+                                        Some((false, format!("开机自启操作失败: {err}")));
+                                }
+                            }
                             lock.request_repaint();
                         }
                     }

@@ -50,6 +50,8 @@ pub enum GuiCommand {
     SaveConfig(AppConfig),
     SetSelectionMode(SelectionMode),
     OpenSettings,
+    RefreshAutostart,
+    SetAutostart(bool),
     LoadHistory {
         only_favorites: bool,
         query: String,
@@ -93,6 +95,8 @@ pub struct SharedPopupState {
     pub settings_model: String,
     pub settings_stream: bool,
     pub settings_hotkey: String,
+    pub settings_autostart: bool,
+    pub autostart_feedback: Option<(bool, String)>,
     pub test_feedback: Option<(bool, String)>,
     /// Set by the hotkey registration callback, independently of config saving.
     pub hotkey_feedback: Option<(bool, String)>,
@@ -180,6 +184,8 @@ impl SharedPopupState {
             settings_model: p_cfg.model,
             settings_stream: p_cfg.stream,
             settings_hotkey: config.selection.hotkey.clone(),
+            settings_autostart: false,
+            autostart_feedback: None,
             test_feedback: None,
             hotkey_feedback: None,
             current_hash_key: None,
@@ -475,6 +481,7 @@ impl SharedPopupState {
             self.settings_stream = true;
         }
         self.settings_hotkey = config.selection.hotkey.clone();
+        self.autostart_feedback = None;
         self.test_feedback = None;
     }
 

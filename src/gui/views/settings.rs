@@ -157,7 +157,26 @@ pub(crate) fn render_settings_view(
                         {
                             let _ = config.save();
                         }
+                        ui.add_space(8.0);
+                        let mut autostart = lock.settings_autostart;
+                        if ui.checkbox(&mut autostart, "开机自启").changed() {
+                            lock.settings_autostart = autostart;
+                            lock.autostart_feedback = None;
+                            if let Some(ref tx) = lock.tx_command {
+                                let _ = tx.send(GuiCommand::SetAutostart(autostart));
+                            }
+                        }
                     });
+                    if let Some((ok, ref msg)) = lock.autostart_feedback {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(msg)
+                                    .size(theme::FS_ACTION)
+                                    .color(if ok { theme::OK } else { theme::ERR }),
+                            )
+                            .wrap(),
+                        );
+                    }
                     if let Some((ok, msg)) = &lock.hotkey_feedback {
                         ui.add(
                             egui::Label::new(

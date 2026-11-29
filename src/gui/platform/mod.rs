@@ -1,3 +1,4 @@
+pub(crate) mod autostart;
 #[cfg(target_os = "linux")]
 pub(crate) mod tray_linux;
 #[cfg(windows)]

@@ -114,6 +114,9 @@ pub(crate) fn render_header_bar(
                             if lock.active_view == ActiveView::Settings {
                                 let active_p = lock.active_provider.clone();
                                 lock.load_provider_settings(config, &active_p);
+                                if let Some(ref tx) = lock.tx_command {
+                                    let _ = tx.send(GuiCommand::RefreshAutostart);
+                                }
                             }
                         }
                         if icon_button(ui, Icon::History, show_history, true, "翻译历史与收藏")
