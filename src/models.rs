@@ -5,6 +5,52 @@ use std::sync::LazyLock;
 static RE_HYPHEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-zA-Z]+)-\s*\n\s*([a-zA-Z]+)").unwrap());
 
+/// LLM 对话场景预设（`Translate` 对微软/OpenAI 通用；其余仅 OpenAI 兼容 LLM 引擎支持）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptPreset {
+    #[default]
+    Translate,
+    Academic,
+    Polish,
+    Explain,
+}
+
+impl PromptPreset {
+    pub const ALL: [Self; 4] = [Self::Translate, Self::Academic, Self::Polish, Self::Explain];
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Translate => "translate",
+            Self::Academic => "academic",
+            Self::Polish => "polish",
+            Self::Explain => "explain",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "academic" => Self::Academic,
+            "polish" => Self::Polish,
+            "explain" => Self::Explain,
+            _ => Self::Translate,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "翻译",
+            Self::Academic => "学术",
+            Self::Polish => "润色",
+            Self::Explain => "解释",
+        }
+    }
+
+    pub fn requires_llm(self) -> bool {
+        !matches!(self, Self::Translate)
+    }
+}
+
 /// 翻译请求实体
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslationRequest {
@@ -12,6 +58,8 @@ pub struct TranslationRequest {
     pub source_lang: String,
     pub target_lang: String,
     pub context: Option<String>,
+    #[serde(default)]
+    pub preset: PromptPreset,
 }
 
 impl TranslationRequest {
@@ -21,6 +69,7 @@ impl TranslationRequest {
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
             context: None,
+            preset: PromptPreset::Translate,
         }
     }
 
@@ -34,7 +83,13 @@ impl TranslationRequest {
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
             context: None,
+            preset: PromptPreset::Translate,
         }
+    }
+
+    pub fn with_preset(mut self, preset: PromptPreset) -> Self {
+        self.preset = preset;
+        self
     }
 
     /// 清洗待翻译文本：
@@ -77,6 +132,8 @@ pub struct TranslationResult {
     pub phonetic: Option<String>,
     #[serde(default)]
     pub detected_lang: Option<String>,
+    #[serde(default)]
+    pub preset: PromptPreset,
 }
 
 impl TranslationResult {
@@ -99,6 +156,26 @@ impl TranslationResult {
             from_cache: false,
             phonetic: None,
             detected_lang: None,
+            preset: PromptPreset::Translate,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_preset_round_trips_keys_and_llm_requirements() {
+        for preset in PromptPreset::ALL {
+            assert_eq!(PromptPreset::from_key(preset.as_key()), preset);
+            assert_eq!(preset.requires_llm(), preset != PromptPreset::Translate);
+        }
+        assert_eq!(PromptPreset::from_key("unknown"), PromptPreset::Translate);
+        let legacy: TranslationResult = serde_json::from_str(
+            r#"{"original_text":"hi","translated_text":"你好","source_lang":"en","target_lang":"zh-CN","provider":"microsoft","latency_ms":1.0,"from_cache":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.preset, PromptPreset::Translate);
     }
 }

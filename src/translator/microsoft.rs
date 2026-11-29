@@ -229,6 +229,7 @@ impl MicrosoftTranslator {
                                                 from_cache: false,
                                                 phonetic,
                                                 detected_lang: detected,
+                                                preset: req.preset,
                                             });
                                         }
                                     }
@@ -297,6 +298,7 @@ impl MicrosoftTranslator {
                                 from_cache: false,
                                 phonetic: None,
                                 detected_lang: None,
+                                preset: req.preset,
                             });
                         }
                     }

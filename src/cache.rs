@@ -4,7 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::models::{TranslationRequest, TranslationResult};
+use crate::models::{PromptPreset, TranslationRequest, TranslationResult};
+
+const CACHE_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
@@ -14,6 +16,8 @@ pub struct HistoryEntry {
     pub source_lang: String,
     pub target_lang: String,
     pub provider: String,
+    pub preset: PromptPreset,
+    pub phonetic: Option<String>,
     pub latency_ms: f64,
     pub is_favorite: bool,
     pub last_accessed_at: String,
@@ -76,43 +80,67 @@ impl SQLiteCache {
         })
     }
 
+    fn has_column(conn: &Connection, col_name: &str) -> Result<bool, rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA table_info(translation_cache)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == col_name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if user_version < 1 {
-            let has_is_favorite = {
-                let mut stmt = conn.prepare("PRAGMA table_info(translation_cache)")?;
-                let mut rows = stmt.query([])?;
-                let mut found = false;
-                while let Some(row) = rows.next()? {
-                    let col_name: String = row.get(1)?;
-                    if col_name == "is_favorite" {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
-
-            let tx = conn.transaction()?;
-            if !has_is_favorite {
-                tx.execute(
-                    "ALTER TABLE translation_cache ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            tx.execute_batch(
-                "
-                CREATE INDEX IF NOT EXISTS idx_history_recent ON translation_cache(last_accessed_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_history_fav ON translation_cache(is_favorite, last_accessed_at DESC);
-                PRAGMA user_version = 1;
-                ",
-            )?;
-            tx.commit()?;
+        if user_version >= CACHE_SCHEMA_VERSION {
+            return Ok(());
         }
+
+        let has_is_favorite = Self::has_column(conn, "is_favorite")?;
+        let has_preset = Self::has_column(conn, "preset")?;
+        let has_phonetic = Self::has_column(conn, "phonetic")?;
+        let has_detected_lang = Self::has_column(conn, "detected_lang")?;
+
+        let tx = conn.transaction()?;
+        if user_version < 1 && !has_is_favorite {
+            tx.execute(
+                "ALTER TABLE translation_cache ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_preset {
+            tx.execute(
+                "ALTER TABLE translation_cache ADD COLUMN preset TEXT NOT NULL DEFAULT 'translate'",
+                [],
+            )?;
+        }
+        if !has_phonetic {
+            tx.execute(
+                "ALTER TABLE translation_cache ADD COLUMN phonetic TEXT",
+                [],
+            )?;
+        }
+        if !has_detected_lang {
+            tx.execute(
+                "ALTER TABLE translation_cache ADD COLUMN detected_lang TEXT",
+                [],
+            )?;
+        }
+        tx.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_history_recent ON translation_cache(last_accessed_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_fav ON translation_cache(is_favorite, last_accessed_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_lookup_preset ON translation_cache(original_text, target_lang, provider, preset);
+            PRAGMA user_version = 2;
+            ",
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// 与言蹊 Python 规范 100% 保持一致的 SHA256 指纹算法
+    /// 与言蹊 Python 规范 100% 保持一致的 SHA256 指纹算法（对应 PromptPreset::Translate）
     /// raw = f"{source_lang}|{target_lang}|{provider}|{normalized}"
     pub fn compute_hash(
         text: &str,
@@ -122,6 +150,26 @@ impl SQLiteCache {
     ) -> String {
         let normalized = text.trim();
         let raw = format!("{source_lang}|{target_lang}|{provider}|{normalized}");
+        let mut hasher = Sha256::new();
+        hasher.update(raw.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    pub fn compute_hash_with_preset(
+        text: &str,
+        source_lang: &str,
+        target_lang: &str,
+        provider: &str,
+        preset: PromptPreset,
+    ) -> String {
+        if preset == PromptPreset::Translate {
+            return Self::compute_hash(text, source_lang, target_lang, provider);
+        }
+        let normalized = text.trim();
+        let raw = format!(
+            "{source_lang}|{target_lang}|{provider}|{}|{normalized}",
+            preset.as_key()
+        );
         let mut hasher = Sha256::new();
         hasher.update(raw.as_bytes());
         format!("{:x}", hasher.finalize())
@@ -137,21 +185,29 @@ impl SQLiteCache {
         provider: &str,
     ) -> Option<(TranslationResult, String, bool)> {
         let clean = req.clean_text();
-        let hash_key = Self::compute_hash(&clean, &req.source_lang, &req.target_lang, provider);
+        let hash_key = Self::compute_hash_with_preset(
+            &clean,
+            &req.source_lang,
+            &req.target_lang,
+            provider,
+            req.preset,
+        );
+        let preset_key = req.preset.as_key();
 
         let conn = self.conn.lock().ok()?;
 
         // 1. 精确哈希键匹配
         let mut stmt = conn
             .prepare(
-                "SELECT original_text, translated_text, source_lang, target_lang, provider, is_favorite
-                 FROM translation_cache WHERE hash_key = ?1",
+                "SELECT original_text, translated_text, source_lang, target_lang, provider, is_favorite, phonetic, detected_lang, preset
+                 FROM translation_cache WHERE hash_key = ?1 AND preset = ?2",
             )
             .ok()?;
 
         let mut rows = stmt
-            .query_map(params![hash_key], |row| {
+            .query_map(params![hash_key, preset_key], |row| {
                 let is_favorite: i64 = row.get(5)?;
+                let preset_raw: String = row.get(8)?;
                 Ok((
                     TranslationResult {
                         original_text: row.get(0)?,
@@ -161,8 +217,9 @@ impl SQLiteCache {
                         provider: row.get(4)?,
                         latency_ms: 0.0,
                         from_cache: true,
-                        phonetic: None,
-                        detected_lang: None,
+                        phonetic: row.get(6)?,
+                        detected_lang: row.get(7)?,
+                        preset: PromptPreset::from_key(&preset_raw),
                     },
                     is_favorite != 0,
                 ))
@@ -179,21 +236,22 @@ impl SQLiteCache {
             return Some((res, hash_key, is_fav));
         }
 
-        // 2. 智能模糊匹配：若查询源语言为 auto，自动命中已缓存的目标语言相同条目
+        // 2. 智能模糊匹配：若查询源语言为 auto，自动命中同预设、同目标语种条目
         if req.source_lang == "auto" {
             let mut stmt2 = conn
                 .prepare(
-                    "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, is_favorite
+                    "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, is_favorite, phonetic, detected_lang, preset
                      FROM translation_cache
-                     WHERE original_text = ?1 AND target_lang = ?2 AND provider = ?3
+                     WHERE original_text = ?1 AND target_lang = ?2 AND provider = ?3 AND preset = ?4
                      ORDER BY last_accessed_at DESC LIMIT 1",
                 )
                 .ok()?;
 
             let mut rows2 = stmt2
-                .query_map(params![clean, req.target_lang, provider], |row| {
+                .query_map(params![clean, req.target_lang, provider, preset_key], |row| {
                     let hk: String = row.get(0)?;
                     let is_favorite: i64 = row.get(6)?;
+                    let preset_raw: String = row.get(9)?;
                     Ok((
                         hk,
                         TranslationResult {
@@ -204,8 +262,9 @@ impl SQLiteCache {
                             provider: row.get(5)?,
                             latency_ms: 0.0,
                             from_cache: true,
-                            phonetic: None,
-                            detected_lang: None,
+                            phonetic: row.get(7)?,
+                            detected_lang: row.get(8)?,
+                            preset: PromptPreset::from_key(&preset_raw),
                         },
                         is_favorite != 0,
                     ))
@@ -231,11 +290,12 @@ impl SQLiteCache {
             return None;
         }
 
-        let hash_key = Self::compute_hash(
+        let hash_key = Self::compute_hash_with_preset(
             &res.original_text,
             &res.source_lang,
             &res.target_lang,
             &res.provider,
+            res.preset,
         );
 
         let Ok(conn) = self.conn.lock() else {
@@ -244,10 +304,12 @@ impl SQLiteCache {
 
         if let Err(e) = conn.execute(
             "INSERT INTO translation_cache (
-                hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, last_accessed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP)
+                hash_key, original_text, translated_text, source_lang, target_lang, provider, preset, phonetic, detected_lang, latency_ms, last_accessed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CURRENT_TIMESTAMP)
              ON CONFLICT(hash_key) DO UPDATE SET
                 translated_text = excluded.translated_text,
+                phonetic = COALESCE(excluded.phonetic, translation_cache.phonetic),
+                detected_lang = COALESCE(excluded.detected_lang, translation_cache.detected_lang),
                 latency_ms = excluded.latency_ms,
                 last_accessed_at = CURRENT_TIMESTAMP,
                 access_count = translation_cache.access_count + 1",
@@ -258,6 +320,9 @@ impl SQLiteCache {
                 res.source_lang,
                 res.target_lang,
                 res.provider,
+                res.preset.as_key(),
+                res.phonetic,
+                res.detected_lang,
                 res.latency_ms
             ],
         ) {
@@ -266,6 +331,15 @@ impl SQLiteCache {
         }
 
         Some(hash_key)
+    }
+
+    pub fn update_phonetic(&self, hash_key: &str, phonetic: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE translation_cache SET phonetic = ?2 WHERE hash_key = ?1",
+            params![hash_key, phonetic],
+        )?;
+        Ok(())
     }
 
     pub fn list_history(
@@ -284,6 +358,7 @@ impl SQLiteCache {
         let limit_i64 = limit as i64;
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HistoryEntry> {
             let fav: i64 = row.get(7)?;
+            let preset_raw: String = row.get(10)?;
             Ok(HistoryEntry {
                 hash_key: row.get(0)?,
                 original_text: row.get(1)?,
@@ -295,18 +370,20 @@ impl SQLiteCache {
                 is_favorite: fav != 0,
                 last_accessed_at: row.get(8)?,
                 access_count: row.get(9)?,
+                preset: PromptPreset::from_key(&preset_raw),
+                phonetic: row.get(11)?,
             })
         };
 
         if trimmed.is_empty() {
             let sql = if only_favorites {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1)
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
                  FROM translation_cache
                  WHERE is_favorite = 1
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?1"
             } else {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1)
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
                  FROM translation_cache
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?1"
@@ -321,13 +398,13 @@ impl SQLiteCache {
         } else {
             let pattern = format!("%{}%", escape_like(trimmed));
             let sql = if only_favorites {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1)
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
                  FROM translation_cache
                  WHERE is_favorite = 1 AND (original_text LIKE ?1 ESCAPE '\\' OR translated_text LIKE ?1 ESCAPE '\\')
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?2"
             } else {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1)
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
                  FROM translation_cache
                  WHERE (original_text LIKE ?1 ESCAPE '\\' OR translated_text LIKE ?1 ESCAPE '\\')
                  ORDER BY last_accessed_at DESC, rowid DESC
@@ -424,11 +501,12 @@ mod tests {
             from_cache: false,
             phonetic: None,
             detected_lang: None,
+            preset: PromptPreset::Translate,
         }
     }
 
     #[test]
-    fn migrates_v0_table_to_v1_preserving_existing_rows() {
+    fn migrates_v0_and_v1_tables_to_v2_preserving_existing_rows() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "
@@ -458,14 +536,47 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 1);
+            assert_eq!(ver, CACHE_SCHEMA_VERSION);
         }
 
         let entries = cache.list_history(false, "", 10);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].hash_key, "legacy_hk");
         assert_eq!(entries[0].original_text, "hello");
+        assert_eq!(entries[0].preset, PromptPreset::Translate);
         assert!(!entries[0].is_favorite);
+
+        // Also verify direct v1 -> v2 migration preserves favorites.
+        let conn_v1 = Connection::open_in_memory().unwrap();
+        conn_v1
+            .execute_batch(
+                "
+            CREATE TABLE translation_cache (
+                hash_key TEXT PRIMARY KEY,
+                original_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                source_lang TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_accessed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                access_count INTEGER DEFAULT 1,
+                is_favorite INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO translation_cache (
+                hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite
+            ) VALUES ('v1_fav', 'cache', '缓存', 'en', 'zh-CN', 'microsoft', 5.0, 1);
+            PRAGMA user_version = 1;
+            ",
+            )
+            .unwrap();
+        let cache_v1 = SQLiteCache::from_connection(conn_v1).unwrap();
+        let favs = cache_v1.list_history(true, "", 10);
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].hash_key, "v1_fav");
+        assert_eq!(favs[0].preset, PromptPreset::Translate);
+        assert!(favs[0].is_favorite);
     }
 
     #[test]
@@ -566,6 +677,7 @@ mod tests {
             from_cache: false,
             phonetic: None,
             detected_lang: None,
+            preset: PromptPreset::Translate,
         };
         let written_key = cache.put(&stored_res).expect("write should return hash_key");
         let auto_key = SQLiteCache::compute_hash("hello", "auto", "zh-CN", "microsoft");
@@ -579,5 +691,73 @@ mod tests {
         assert_eq!(hit.translated_text, "你好");
         assert_eq!(hit_key, written_key);
         assert!(is_fav);
+    }
+
+    #[test]
+    fn presets_isolate_cache_keys_fuzzy_lookup_and_preserve_phonetic_on_conflict() {
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            SQLiteCache::compute_hash_with_preset(
+                "term",
+                "en",
+                "zh-CN",
+                "deepseek",
+                PromptPreset::Translate
+            ),
+            SQLiteCache::compute_hash("term", "en", "zh-CN", "deepseek")
+        );
+
+        let tr_res = TranslationResult {
+            original_text: "term".into(),
+            translated_text: "术语".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            provider: "deepseek".into(),
+            latency_ms: 10.0,
+            from_cache: false,
+            phonetic: Some("/tɜːrm/".into()),
+            detected_lang: Some("en".into()),
+            preset: PromptPreset::Translate,
+        };
+        let hk_tr = cache.put(&tr_res).unwrap();
+
+        let ac_res = TranslationResult {
+            translated_text: "学术术语".into(),
+            phonetic: None,
+            preset: PromptPreset::Academic,
+            ..tr_res.clone()
+        };
+        let hk_ac = cache.put(&ac_res).unwrap();
+        assert_ne!(hk_tr, hk_ac);
+
+        // Auto fuzzy lookup must not mix Translate and Explain/Academic.
+        let req_tr = TranslationRequest::with_langs("term", "auto", "zh-CN");
+        let (hit_tr, _, _) = cache.get_entry(&req_tr, "deepseek").unwrap();
+        assert_eq!(hit_tr.translated_text, "术语");
+        assert_eq!(hit_tr.phonetic.as_deref(), Some("/tɜːrm/"));
+        assert_eq!(hit_tr.detected_lang.as_deref(), Some("en"));
+
+        let req_explain =
+            TranslationRequest::with_langs("term", "auto", "zh-CN").with_preset(PromptPreset::Explain);
+        assert!(cache.get_entry(&req_explain, "deepseek").is_none());
+
+        // Conflicting put without phonetic must preserve existing phonetic & favorite.
+        assert!(cache.toggle_favorite(&hk_tr).unwrap());
+        let overwrite = TranslationResult {
+            translated_text: "新术语".into(),
+            phonetic: None,
+            ..tr_res
+        };
+        cache.put(&overwrite);
+        let (after, _, fav) = cache.get_entry(&req_tr, "deepseek").unwrap();
+        assert!(fav);
+        assert_eq!(after.translated_text, "新术语");
+        assert_eq!(after.phonetic.as_deref(), Some("/tɜːrm/"));
+
+        cache.update_phonetic(&hk_ac, "/ˈæk.ə.dem.ɪk/").unwrap();
+        let req_ac =
+            TranslationRequest::with_langs("term", "en", "zh-CN").with_preset(PromptPreset::Academic);
+        let (hit_ac, _, _) = cache.get_entry(&req_ac, "deepseek").unwrap();
+        assert_eq!(hit_ac.phonetic.as_deref(), Some("/ˈæk.ə.dem.ɪk/"));
     }
 }

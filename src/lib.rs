@@ -1,7 +1,9 @@
 pub mod cache;
 pub mod config;
+pub mod export;
 pub mod gui;
 pub mod models;
+pub mod phonetic;
 pub mod selection;
 pub mod single_instance;
 pub mod translator;

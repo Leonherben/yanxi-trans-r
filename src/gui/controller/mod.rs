@@ -1,21 +1,19 @@
+mod translation;
+
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cache::SQLiteCache;
-use crate::config::{AppConfig, SelectionMode, provider_display_name};
+use crate::config::{AppConfig, SelectionMode};
 use crate::gui::platform;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
 use crate::selection::SelectionEvent;
 use crate::translator::create_translator;
 
-pub(crate) struct TranslationJob {
-    pub text: String,
-    pub source_lang: String,
-    pub target_lang: String,
-    pub provider_name: String,
-    pub request_id: u64,
-}
+#[allow(unused_imports)]
+pub(crate) use translation::{TranslationJob, perform_translation};
+use translation::spawn_translation_task;
 
 pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Option<&str>) {
     let now = std::time::Instant::now();
@@ -141,7 +139,7 @@ pub(crate) async fn handle_worker_events(
                         );
                         println!("[Yanxi] 划词事件触发 @ ({}, {}): \"{}\"", pos.0, pos.1, text);
 
-                        let (provider_name, source_lang, target_lang, ctx_to_wake) = {
+                        let (provider_name, preset, source_lang, target_lang, ctx_to_wake) = {
                             let mut lock = match state.lock() {
                                 Ok(l) => l,
                                 Err(_) => continue,
@@ -162,8 +160,16 @@ pub(crate) async fn handle_worker_events(
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
+                            let preset = if lock.active_provider == "microsoft"
+                                && lock.active_preset.requires_llm()
+                            {
+                                crate::models::PromptPreset::Translate
+                            } else {
+                                lock.active_preset
+                            };
                             (
                                 lock.active_provider.clone(),
+                                preset,
                                 lock.source_lang.clone(),
                                 lock.target_lang.clone(),
                                 lock.ctx.clone(),
@@ -207,6 +213,7 @@ pub(crate) async fn handle_worker_events(
                                 source_lang,
                                 target_lang,
                                 provider_name,
+                                preset,
                                 request_id: req_id,
                             },
                             &config,
@@ -264,8 +271,20 @@ pub(crate) async fn handle_worker_events(
             }
             Some(cmd) = rx_cmd.recv() => {
                 match cmd {
-                    GuiCommand::Translate { text, source_lang, target_lang, provider } => {
-                        println!("[Yanxi] 交互翻译请求: \"{}\" -> [{} ({})]", text, provider, target_lang);
+                    GuiCommand::Translate {
+                        text,
+                        source_lang,
+                        target_lang,
+                        provider,
+                        preset,
+                    } => {
+                        println!(
+                            "[Yanxi] 交互翻译请求: \"{}\" -> [{} / {} ({})]",
+                            text,
+                            provider,
+                            preset.as_key(),
+                            target_lang
+                        );
                         next_request_id += 1;
                         let req_id = next_request_id;
                         if let Some(handle) = active_translation_abort.take() {
@@ -277,6 +296,7 @@ pub(crate) async fn handle_worker_events(
                                 source_lang,
                                 target_lang,
                                 provider_name: provider,
+                                preset,
                                 request_id: req_id,
                             },
                             &config,
@@ -303,10 +323,10 @@ pub(crate) async fn handle_worker_events(
                             }
                         });
                     }
-                    GuiCommand::PlayTts { text, accent } => {
-                        println!("[Yanxi] 播放发音: \"{}\" ({:?})", text, accent);
+                    GuiCommand::PlayTts { text, voice } => {
+                        println!("[Yanxi] 播放发音: \"{}\" ({:?})", text, voice);
                         tokio::spawn(async move {
-                            crate::tts::play_pronunciation(&text, accent).await;
+                            crate::tts::play_speech(&text, voice).await;
                         });
                     }
                     GuiCommand::SaveConfig(new_cfg) => {
@@ -406,265 +426,89 @@ pub(crate) async fn handle_worker_events(
                         let fav_update = (!keep_favorites).then_some((None, false));
                         reload_history_entries(&cache, &state, fav_update);
                     }
-                }
-            }
-        }
-    }
-}
-
-async fn try_provider_translation(
-    provider_name: &str,
-    config: &AppConfig,
-    req: &TranslationRequest,
-    raw_text: &str,
-    cache: &SQLiteCache,
-    state: &Arc<Mutex<SharedPopupState>>,
-    request_id: u64,
-) -> Result<(crate::models::TranslationResult, String, bool), String> {
-    if let Some((cached, hash_key, is_fav)) = cache.get_entry(req, provider_name) {
-        println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        return Ok((cached, hash_key, is_fav));
-    }
-
-    let provider_cfg = config
-        .providers
-        .get(provider_name)
-        .ok_or_else(|| format!("找不到服务商 [{provider_name}] 配置"))?;
-
-    let translator = create_translator(provider_cfg);
-    let outcome = translator
-        .translate_stream(req, |delta| {
-            append_streaming_delta(state, request_id, raw_text, provider_name, delta);
-        })
-        .await;
-
-    if !is_latest(state, request_id) {
-        return Err("cancelled".into());
-    }
-
-    match outcome {
-        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
-            println!(
-                "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
-                res.latency_ms, res.translated_text
-            );
-            let hash_key = cache.put(&res).unwrap_or_else(|| {
-                SQLiteCache::compute_hash(
-                    &res.original_text,
-                    &res.source_lang,
-                    &res.target_lang,
-                    &res.provider,
-                )
-            });
-            let is_fav = cache.is_favorite(&hash_key);
-            Ok((res, hash_key, is_fav))
-        }
-        Ok(res) => {
-            eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
-            Err(res.translated_text)
-        }
-        Err(e) => {
-            eprintln!("[Yanxi] 请求异常: {e}");
-            Err(e.to_string())
-        }
-    }
-}
-
-pub(crate) async fn perform_translation(
-    job: TranslationJob,
-    config: AppConfig,
-    cache: SQLiteCache,
-    state: Arc<Mutex<SharedPopupState>>,
-) {
-    let TranslationJob {
-        text,
-        source_lang,
-        target_lang,
-        provider_name,
-        request_id,
-    } = job;
-    let effective_target = if (source_lang == "auto" || source_lang == "zh-CN")
-        && target_lang == "zh-CN"
-        && text.chars().any(|c| ('\u{4e00}'..='\u{9fa5}').contains(&c))
-    {
-        "en"
-    } else {
-        target_lang.as_str()
-    };
-    let req = TranslationRequest::with_langs(&text, &source_lang, effective_target);
-
-    if !is_latest(&state, request_id) {
-        return;
-    }
-
-    let primary_err = match try_provider_translation(
-        &provider_name,
-        &config,
-        &req,
-        &text,
-        &cache,
-        &state,
-        request_id,
-    )
-    .await
-    {
-        Ok((res, hash_key, is_fav)) => {
-            publish_success(&state, request_id, res, hash_key, is_fav, None);
-            return;
-        }
-        Err(err) => {
-            if !is_latest(&state, request_id) {
-                println!("[Yanxi] 丢弃过期翻译结果 (请求 #{request_id})");
-                return;
-            }
-            err
-        }
-    };
-
-    if let Some(ref fb_name) = config.fallback_provider {
-        if fb_name != &provider_name && config.providers.contains_key(fb_name) {
-            eprintln!(
-                "[Yanxi] 主引擎 [{provider_name}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
-            );
-            match try_provider_translation(
-                fb_name,
-                &config,
-                &req,
-                &text,
-                &cache,
-                &state,
-                request_id,
-            )
-            .await
-            {
-                Ok((res, hash_key, is_fav)) => {
-                    let notice = format!(
-                        "{} 失败，已自动回退至 {}",
-                        provider_display_name(&provider_name),
-                        provider_display_name(fb_name),
-                    );
-                    publish_success(&state, request_id, res, hash_key, is_fav, Some(notice));
-                    return;
-                }
-                Err(fb_err) => {
-                    if !is_latest(&state, request_id) {
-                        println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
-                        return;
+                    GuiCommand::ExportFavorites { format } => {
+                        let favorites = cache.list_history(true, "", 1000);
+                        let state_task = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let feedback = tokio::task::spawn_blocking(move || {
+                                let count = favorites.len();
+                                let dir = crate::export::default_export_dir();
+                                match crate::export::export_favorites_to_dir(&favorites, format, &dir) {
+                                    Ok(path) => {
+                                        let filename = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("favorites");
+                                        crate::gui::state::ExportFeedback {
+                                            ok: true,
+                                            message: format!("已导出 {count} 条至 {filename}"),
+                                            path: Some(path.display().to_string()),
+                                        }
+                                    }
+                                    Err(err) => crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: err,
+                                        path: None,
+                                    },
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| crate::gui::state::ExportFeedback {
+                                ok: false,
+                                message: format!("导出失败: {e}"),
+                                path: None,
+                            });
+                            if let Ok(mut lock) = state_task.lock() {
+                                lock.export_feedback = Some(feedback);
+                                lock.request_repaint();
+                            }
+                        });
                     }
-                    publish_status(
-                        &state,
-                        request_id,
-                        TranslationStatus::Error {
-                            original_text: text,
-                            message: format!(
-                                "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
-                                provider_display_name(fb_name)
-                            ),
-                        },
-                    );
-                    return;
+                    GuiCommand::CopyFavoritesMarkdown => {
+                        let favorites = cache.list_history(true, "", 1000);
+                        let state_task = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let feedback = tokio::task::spawn_blocking(move || {
+                                if favorites.is_empty() {
+                                    return crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: "暂无可复制的收藏记录".into(),
+                                        path: None,
+                                    };
+                                }
+                                let md = crate::export::format_favorites_markdown(&favorites);
+                                match arboard::Clipboard::new()
+                                    .and_then(|mut cb| cb.set_text(md))
+                                {
+                                    Ok(()) => crate::gui::state::ExportFeedback {
+                                        ok: true,
+                                        message: format!(
+                                            "已复制 {} 条收藏的 Markdown",
+                                            favorites.len()
+                                        ),
+                                        path: None,
+                                    },
+                                    Err(err) => crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: format!("写入剪贴板失败: {err}"),
+                                        path: None,
+                                    },
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| crate::gui::state::ExportFeedback {
+                                ok: false,
+                                message: format!("复制失败: {e}"),
+                                path: None,
+                            });
+                            if let Ok(mut lock) = state_task.lock() {
+                                lock.export_feedback = Some(feedback);
+                                lock.request_repaint();
+                            }
+                        });
+                    }
                 }
             }
-        }
-    }
-
-    publish_status(
-        &state,
-        request_id,
-        TranslationStatus::Error {
-            original_text: text,
-            message: primary_err,
-        },
-    );
-}
-
-fn spawn_translation_task(
-    job: TranslationJob,
-    config: &AppConfig,
-    cache: &SQLiteCache,
-    state: &Arc<Mutex<SharedPopupState>>,
-) -> tokio::task::AbortHandle {
-    if let Ok(mut lock) = state.lock() {
-        lock.request_seq = job.request_id;
-        lock.current_hash_key = None;
-        lock.current_is_favorite = false;
-        lock.fallback_notice = None;
-        lock.request_repaint();
-    }
-    let state_task = Arc::clone(state);
-    let cache_task = cache.clone();
-    let config_task = config.clone();
-    tokio::spawn(async move {
-        perform_translation(job, config_task, cache_task, state_task).await;
-    })
-    .abort_handle()
-}
-
-fn append_streaming_delta(
-    state: &Arc<Mutex<SharedPopupState>>,
-    request_id: u64,
-    original_text: &str,
-    provider: &str,
-    delta: &str,
-) {
-    if delta.is_empty() {
-        return;
-    }
-    if let Ok(mut lock) = state.lock() {
-        if lock.request_seq == request_id {
-            lock.current_hash_key = None;
-            lock.current_is_favorite = false;
-            lock.fallback_notice = None;
-            match &mut lock.status {
-                TranslationStatus::Streaming { partial_text, .. } => {
-                    partial_text.push_str(delta);
-                }
-                _ => {
-                    lock.status = TranslationStatus::Streaming {
-                        original_text: original_text.to_owned(),
-                        partial_text: delta.to_owned(),
-                        provider: provider.to_owned(),
-                    };
-                }
-            }
-            lock.request_repaint();
-        }
-    }
-}
-
-fn publish_success(
-    state: &Arc<Mutex<SharedPopupState>>,
-    request_id: u64,
-    res: crate::models::TranslationResult,
-    hash_key: String,
-    is_favorite: bool,
-    fallback_notice: Option<String>,
-) {
-    if let Ok(mut lock) = state.lock() {
-        if lock.request_seq == request_id {
-            lock.current_hash_key = Some(hash_key);
-            lock.current_is_favorite = is_favorite;
-            lock.fallback_notice = fallback_notice;
-            lock.status = TranslationStatus::Success(res);
-            lock.request_repaint();
-        }
-    }
-}
-
-fn publish_status(
-    state: &Arc<Mutex<SharedPopupState>>,
-    request_id: u64,
-    status: TranslationStatus,
-) {
-    // Compare and publish under the same lock: an old request must not replace
-    // the state after a newer request has become active.
-    if let Ok(mut lock) = state.lock() {
-        if lock.request_seq == request_id {
-            lock.current_hash_key = None;
-            lock.current_is_favorite = false;
-            lock.fallback_notice = None;
-            lock.status = status;
-            lock.request_repaint();
         }
     }
 }
@@ -690,174 +534,5 @@ fn reload_history_entries(
             }
         }
         lock.request_repaint();
-    }
-}
-
-fn is_latest(state: &Arc<Mutex<SharedPopupState>>, request_id: u64) -> bool {
-    state
-        .lock()
-        .map(|lock| lock.request_seq == request_id)
-        .unwrap_or(false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shortcut_translates_selection_then_hides_and_reopens_same_word() {
-        let mut config = AppConfig::default();
-        config.ui.start_hidden = true;
-        let mut state = SharedPopupState::new(&config);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        state.tx_command = Some(tx);
-        apply_hotkey_selection(&mut state, Some(" Hello world "));
-        assert!(state.is_visible);
-        assert_eq!(state.edit_text, "Hello world");
-        assert!(
-            matches!(rx.try_recv().unwrap(), GuiCommand::Translate { text, .. } if text == "Hello world")
-        );
-        apply_hotkey_selection(&mut state, Some("Hello world"));
-        assert!(!state.is_visible);
-        assert!(rx.try_recv().is_err());
-        apply_hotkey_selection(&mut state, Some("Hello world"));
-        assert!(state.is_visible);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            GuiCommand::Translate { .. }
-        ));
-    }
-
-    #[test]
-    fn empty_selection_only_toggles_and_oversized_selection_does_not_send_request() {
-        let mut state = SharedPopupState::new(&AppConfig::default());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        state.tx_command = Some(tx);
-        state.is_visible = false;
-        apply_hotkey_selection(&mut state, None);
-        assert!(state.is_visible);
-        assert!(state.edit_text.is_empty());
-        assert!(rx.try_recv().is_err());
-        apply_hotkey_selection(&mut state, Some(&"中".repeat(3001)));
-        assert!(matches!(state.status, TranslationStatus::Error { .. }));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn late_translation_does_not_replace_current_request() {
-        let state = Arc::new(Mutex::new(SharedPopupState::new(&AppConfig::default())));
-        state.lock().unwrap().request_seq = 2;
-        let current = TranslationStatus::Loading {
-            original_text: "latest".into(),
-        };
-        publish_status(&state, 2, current.clone());
-        publish_status(
-            &state,
-            1,
-            TranslationStatus::Error {
-                original_text: "old".into(),
-                message: "late error".into(),
-            },
-        );
-        assert_eq!(state.lock().unwrap().status, current);
-    }
-
-    fn spawn_mock_http_server(status_line: &str, body: &str) -> String {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let status = status_line.to_string();
-        let payload = body.to_string();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0u8; 2048];
-                let _ = stream.read(&mut req_buf);
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        format!("http://{addr}/v1")
-    }
-
-    #[test]
-    fn primary_failure_auto_fallbacks_to_fallback_provider_without_mutating_active_provider() {
-        use crate::config::ProviderConfig;
-        use rusqlite::Connection;
-
-        let fail_url = spawn_mock_http_server("500 Internal Server Error", r#"{"error":"boom"}"#);
-        let ok_url = spawn_mock_http_server(
-            "200 OK",
-            r#"{"choices":[{"message":{"content":"回退译文"}}]}"#,
-        );
-
-        let mut config = AppConfig {
-            active_provider: "deepseek".into(),
-            fallback_provider: Some("custom".into()),
-            ..AppConfig::default()
-        };
-        config.providers.insert(
-            "deepseek".into(),
-            ProviderConfig {
-                name: "deepseek".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: fail_url,
-                api_key: "sk-fail".into(),
-                model: "m1".into(),
-                timeout_seconds: 5.0,
-                system_prompt: "Translate".into(),
-                stream: false,
-            },
-        );
-        config.providers.insert(
-            "custom".into(),
-            ProviderConfig {
-                name: "custom".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: ok_url,
-                api_key: "sk-ok".into(),
-                model: "m2".into(),
-                timeout_seconds: 5.0,
-                system_prompt: "Translate".into(),
-                stream: false,
-            },
-        );
-
-        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
-        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
-        state.lock().unwrap().request_seq = 1;
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(perform_translation(
-            TranslationJob {
-                text: "hello".into(),
-                source_lang: "en".into(),
-                target_lang: "zh-CN".into(),
-                provider_name: "deepseek".into(),
-                request_id: 1,
-            },
-            config.clone(),
-            cache.clone(),
-            Arc::clone(&state),
-        ));
-
-        let locked = state.lock().unwrap();
-        assert_eq!(config.active_provider, "deepseek");
-        assert!(locked.fallback_notice.as_deref().unwrap().contains("DeepSeek"));
-        assert!(matches!(
-            &locked.status,
-            TranslationStatus::Success(res)
-                if res.provider == "custom" && res.translated_text == "回退译文"
-        ));
-        let cached = cache.get(
-            &TranslationRequest::with_langs("hello", "en", "zh-CN"),
-            "custom",
-        );
-        assert_eq!(cached.unwrap().translated_text, "回退译文");
     }
 }

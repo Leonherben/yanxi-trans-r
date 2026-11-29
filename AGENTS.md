@@ -17,25 +17,29 @@ src/
 ├── main.rs                    # 唯一二进制入口 yanxi（支持 --version/--help/--hidden/--toggle/--translate-*/--history）
 ├── lib.rs                     # 库根模块导出
 ├── config.rs                  # 配置读写（~/.config/yanxi/config.json）、schema_version 0->1 迁移、主题/字号与回退引擎
-├── cache.rs                   # SQLite 缓存（~/.local/share/yanxi/cache.db，WAL 模式）
-├── models.rs                  # 请求/结果模型及 PDF 跨行英文断词修复
+├── cache.rs                   # SQLite 缓存（~/.local/share/yanxi/cache.db，WAL 模式，v0->v1->v2 迁移）
+├── export.rs                  # 收藏本导出（Markdown / Anki 兼容 UTF-8 BOM + RFC 4180 CSV）
+├── models.rs                  # 请求/结果模型、PromptPreset 场景预设及 PDF 跨行英文断词修复
+├── phonetic.rs                # 单词 IPA 音标异步补全（Free Dictionary API / 有道回退）
 ├── single_instance.rs         # 单实例锁与 IpcCommand 多指令协议（Unix Socket / Windows Named Pipe）
-├── tts.rs                     # 英语发音（有道/百度/Google 回退）与流式/临时文件播放
-├── translator/                # 翻译后端（微软免 Key / OpenAI 兼容接口）
+├── tts.rs                     # 多语种 TTS 发音（英美音 + 中/日/韩/法/德/西，有道/百度/Google 回退）
+├── translator/                # 翻译后端（微软免 Key / OpenAI 兼容接口 + 场景提示词路由）
 ├── selection/                 # 选区监听（Linux X11 PRIMARY / Windows UIA）、Wayland wl-paste 兜底、全局热键
 └── gui/
     ├── mod.rs                 # 启动装配 run_gui() / run_gui_with_options()、单实例/热键/托盘接线、eframe 入口
     ├── ipc.rs                 # CLI 参数解析、StartupOptions、冷启动预抓词与运行时 IpcCommand 分发
-    ├── controller.rs          # 异步事件循环 handle_worker_events()、TranslationJob、失败自动回退与 perform_translation()
-    ├── state.rs               # SharedPopupState、GuiCommand 与 Pin 几何状态机
+    ├── controller/            # 异步事件循环与翻译编排层
+    │   ├── mod.rs             # Worker 事件分发（选区/热键/IPC/历史/收藏导出/发音）
+    │   └── translation.rs     # 翻译调度、失败自动回退护栏、异步音标补全与 perform_translation()
+    ├── state.rs               # SharedPopupState、GuiCommand、会话期 active_preset 与 Pin 几何状态机
     ├── popup.rs               # PopupApp 骨架、eframe::App::logic、PostRenderOps 与几何校验/路由
     ├── fonts.rs               # CJK 字体探测与 skrifa charmap 字形校验
-    ├── views/                 # 纯 egui 视图层（严禁直接引入平台 API、ksni 或 rusqlite）
+    ├── views/                 # 纯 egui 视图层（严禁直接引入平台 API、ksni、rusqlite 或 std::fs）
     │   ├── mod.rs             # 通用控件、HeaderBar 与测试辅助
     │   ├── theme.rs           # ThemePalette（跟随系统/浅色/深色）、字号比例缩放与 egui Visuals 同步
     │   ├── markdown.rs        # 零依赖轻量 Markdown LayoutJob 渲染器
-    │   ├── translator.rs      # 主翻译双栏/纯译文视图（Markdown 译文、回退提示、微软重试）与布局测试
-    │   ├── history.rs         # 本地翻译历史与收藏视图及布局测试
+    │   ├── translator.rs      # 主翻译双栏/纯译文视图（场景预设、Markdown 译文、音标、多语种朗读、回退提示）
+    │   ├── history.rs         # 本地翻译历史与收藏视图（场景标签、MD/CSV 导出）与布局测试
     │   └── settings.rs        # 设置页视图（服务商、主题/字号、开机自启、失败回退）与布局测试
     └── platform/              # 原生窗口、自启与托盘隔离层
         ├── mod.rs             # WindowMoveRequest<H>、ScreenMetrics、TrayCallbacks 及跨平台统一外观函数
@@ -46,7 +50,7 @@ src/
         └── tray_win32.rs      # #[cfg(windows)] Windows 原生系统托盘
 ```
 
-- **视图层平台零依赖**：`src/gui/views/` 严禁引用 `x11rb`、`windows` crate、`ksni`、`rusqlite`，严禁出现 `#[cfg(windows)]` 或 `#[cfg(target_os = "linux")]` 窗口句柄分支；所有原生窗口/托盘调用统一收口于 `src/gui/platform/`，所有 SQLite 读写经 `GuiCommand` 与 `controller.rs` 调度。
+- **视图层平台零依赖**：`src/gui/views/` 严禁引用 `x11rb`、`windows` crate、`ksni`、`rusqlite`、`std::fs`，严禁出现 `#[cfg(windows)]` 或 `#[cfg(target_os = "linux")]` 窗口句柄分支；所有原生窗口/托盘调用统一收口于 `src/gui/platform/`，所有 SQLite 读写与文件导出经 `GuiCommand` 与 `controller/` 调度。
 - **非现行归档**：`revision-0.5.5/`、`verification-0.5.5/` 为本地历史归档（已 `.gitignore`），非现行源码。
 
 ## 3. 构建与验证命令
@@ -66,8 +70,10 @@ src/
 - **数据与安全红线**：
   - `config.json` 在 Unix 下保持 `0o600` 权限，通过 `schema_version` 与 `AppConfig::parse_and_migrate()` 执行 `0 -> 1` 迁移（由历史布尔值反推归一化 `SelectionMode`、钳制 `font_size` 至 `12.0..=20.0`）；解析失败时自动备份 `.json.bak` 且不覆盖原文件，`AppConfig` / `UIConfig` / `ProviderConfig` 新增字段必须使用 `#[serde(default)]`。
   - CLI IPC 协议：`SingleInstance` 支持 `IpcCommand`（`ACTIVATE`、`TOGGLE`、`TRANSLATE_SELECTION`、`TRANSLATE_CLIPBOARD`、`SHOW_HISTORY`）；`--hidden` 在已有实例时不触发唤醒，`--translate-selection` / `--translate-clipboard` 冷启动时必须在创建 `eframe` 窗口前抓取文本（Wayland 下按 `500ms` 超时与字数字节上限安全回退 `wl-paste`）。
-  - 引擎自动回退：主引擎失败后在配置 `fallback_provider` 时用回退引擎结果按实际执行引擎名落库，通过 `SharedPopupState::fallback_notice` 展示单次通知，不改变 `cache.db` Schema 与 `TranslationResult` 结构。
-  - `cache.db` 使用 `PRAGMA user_version` 进行事务化 Schema 迁移（`0 -> 1` 幂等追加 `is_favorite` 与历史索引），保持 `hash_key` 规则向后兼容并开启 WAL 模式；`put()` 使用 `ON CONFLICT(hash_key) DO UPDATE` 严禁抹除 `is_favorite` 与 `created_at`。
+  - 引擎自动回退与场景护栏：主引擎失败后在配置 `fallback_provider` 时用回退引擎结果按实际执行引擎名落库，通过 `SharedPopupState::fallback_notice` 展示单次通知；处于「学术 / 润色 / 解释」等 LLM 专属场景时严禁静默回退至 `microsoft`，仅允许回退至其他 `openai_compatible` 引擎。`active_preset` 为会话期状态，冷启动始终重置为 `PromptPreset::Translate`。
+  - `cache.db` 使用 `PRAGMA user_version` 进行事务化 Schema 迁移（`0 -> 1 -> 2` 幂等追加 `is_favorite`、`preset`、`phonetic`、`detected_lang` 与历史/预设索引）；`PromptPreset::Translate` 保持 `hash_key` 公式向后兼容，非翻译场景按 `|{preset}|` 隔离主键且 `auto` 模糊查询强制限定 `AND preset = ?`；`put()` 使用 `ON CONFLICT(hash_key) DO UPDATE` 与 `COALESCE` 严禁抹除已有 `is_favorite`、`created_at`、`phonetic` 与 `detected_lang`。
+  - 单词 IPA 与多语种 TTS：单词 IPA 查询（`src/phonetic.rs`）在译文展示后完全异步执行并回填当前结果与 `cache.db`（3s 超时，零额外首字延迟）；TTS 依据语种提示与文本脚本自动切换英美音（US/UK）及中/日/韩/法/德/西朗读。
+  - 收藏本导出：`src/export.rs` 零新增 crate 实现 Markdown 笔记与带 UTF-8 BOM（`\u{FEFF}`）及 RFC 4180 转义的 Anki 兼容 CSV 导出，时间戳通过 UTC 公历换算生成。
   - SSE 流式输出不变量：`OpenAICompatibleTranslator` 使用 `connect_timeout` + `read_timeout` 与字节级 `SseLineDecoder`（先按 `b'\n'` 切行再 UTF-8 解码）；仅当流完整结束且满足 `is_latest` 时才写入 `cache.db`，被取消或异常中断的半截内容绝不落库。
   - Linux SNI 系统托盘：基于 `ksni` + `png` 纯 Rust 实现，不阻塞 GUI 主线程，在缺少 D-Bus / `StatusNotifierWatcher` 时降级日志并继续运行。
   - TTS 发音：Linux 下 `gst-launch-1.0` 走 stdin 内存管道，其余播放器（`pw-play` / `paplay` / `mpv`）使用 `/dev/shm` 临时文件播完即删；Windows 端使用 `%TEMP%` 临时文件经 `mciSendStringW` 播放后删除。

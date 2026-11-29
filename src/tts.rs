@@ -9,11 +9,89 @@ pub enum Accent {
     Us,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsVoice {
+    EnUs,
+    EnUk,
+    ZhCn,
+    Ja,
+    Ko,
+    Fr,
+    De,
+    Es,
+}
+
+impl From<Accent> for TtsVoice {
+    fn from(value: Accent) -> Self {
+        match value {
+            Accent::Uk => TtsVoice::EnUk,
+            Accent::Us => TtsVoice::EnUs,
+        }
+    }
+}
+
 pub fn has_english_text(text: &str) -> bool {
     text.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-fn url_encode(input: &str) -> String {
+pub fn detect_tts_voice(text: &str, lang_hint: Option<&str>) -> TtsVoice {
+    let has_kana = text.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
+    let has_hangul = text.chars().any(|c| {
+        ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            || ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{3130}'..='\u{318F}').contains(&c)
+    });
+    let has_han = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk_script = has_kana || has_hangul || has_han;
+
+    if let Some(hint) = lang_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = hint.to_ascii_lowercase();
+        if lower != "auto" {
+            if lower.starts_with("en") {
+                return TtsVoice::EnUs;
+            }
+            if lower.starts_with("zh") && (has_cjk_script || !has_english_text(text)) {
+                return TtsVoice::ZhCn;
+            }
+            if (lower == "ja" || lower == "jp") && (has_cjk_script || !has_english_text(text)) {
+                return TtsVoice::Ja;
+            }
+            if lower.starts_with("ko") && (has_cjk_script || !has_english_text(text)) {
+                return TtsVoice::Ko;
+            }
+            if lower.starts_with("fr") {
+                return TtsVoice::Fr;
+            }
+            if lower.starts_with("de") {
+                return TtsVoice::De;
+            }
+            if lower.starts_with("es") {
+                return TtsVoice::Es;
+            }
+        }
+    }
+
+    if has_kana {
+        return TtsVoice::Ja;
+    }
+    if has_hangul {
+        return TtsVoice::Ko;
+    }
+    if has_han {
+        return TtsVoice::ZhCn;
+    }
+
+    TtsVoice::EnUs
+}
+
+pub fn truncate_tts_text(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+pub(crate) fn url_encode(input: &str) -> String {
     let mut encoded = String::new();
     for byte in input.bytes() {
         match byte {
@@ -29,19 +107,114 @@ fn url_encode(input: &str) -> String {
     encoded
 }
 
-/// 播放指定文本的真人发音。
-/// Linux 下优先经 gst-launch-1.0 的 stdin 内存管道流式播放，其余播放器（pw-play / paplay / mpv）
-/// 使用 `/dev/shm` 临时文件播完即删；Windows 端使用 `%TEMP%` 临时文件经 `mciSendStringW` 播放并在结束后删除。
-pub async fn play_pronunciation(text: &str, accent: Accent) {
+pub fn build_tts_urls(clean: &str, voice: TtsVoice) -> Vec<String> {
+    let bounded = truncate_tts_text(clean.trim(), 200);
+    if bounded.is_empty() {
+        return Vec::new();
+    }
+    let encoded = url_encode(bounded);
+    let is_single_word = !bounded.contains(' ');
+    let mut sources = Vec::new();
+
+    match voice {
+        TtsVoice::EnUs | TtsVoice::EnUk => {
+            let accent_code = if voice == TtsVoice::EnUk { "1" } else { "2" };
+            let tl = if voice == TtsVoice::EnUk {
+                "en-GB"
+            } else {
+                "en-US"
+            };
+            if is_single_word {
+                sources.push(format!(
+                    "https://dict.youdao.com/dictvoice?audio={encoded}&type={accent_code}"
+                ));
+            }
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=en&text={encoded}&spd=3&source=web&voice={}",
+                if voice == TtsVoice::EnUk { "2" } else { "1" }
+            ));
+            if is_single_word {
+                sources.push(format!(
+                    "https://dict.youdao.com/dictvoice?audio={encoded}&type={accent_code}"
+                ));
+            }
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl={tl}&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::ZhCn => {
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=zh&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=zh-CN&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::Ja => {
+            sources.push(format!(
+                "https://dict.youdao.com/dictvoice?audio={encoded}&le=jap"
+            ));
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=jp&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=ja&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::Ko => {
+            sources.push(format!(
+                "https://dict.youdao.com/dictvoice?audio={encoded}&le=ko"
+            ));
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=kor&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=ko&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::Fr => {
+            sources.push(format!(
+                "https://dict.youdao.com/dictvoice?audio={encoded}&le=fr"
+            ));
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=fra&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=fr&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::De => {
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=de&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=de&client=tw-ob&q={encoded}"
+            ));
+        }
+        TtsVoice::Es => {
+            sources.push(format!(
+                "https://fanyi.baidu.com/gettts?lan=spa&text={encoded}&spd=4&source=web"
+            ));
+            sources.push(format!(
+                "https://translate.google.com/translate_tts?ie=UTF-8&tl=es&client=tw-ob&q={encoded}"
+            ));
+        }
+    }
+
+    sources
+}
+
+/// 播放指定语种文本的真人发音。
+pub async fn play_speech(text: &str, voice: TtsVoice) {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() {
         return;
     }
 
-    let bytes = match fetch_audio(&clean, accent).await {
+    let bytes = match fetch_speech_audio(&clean, voice).await {
         Some(bytes) => bytes,
         None => {
-            eprintln!("[Yanxi TTS] 无法从发音服务获取音频数据 (已尝试有道、百度与 Google TTS)");
+            eprintln!("[Yanxi TTS] 无法从发音服务获取音频数据 ({voice:?})");
             return;
         }
     };
@@ -49,43 +222,26 @@ pub async fn play_pronunciation(text: &str, accent: Accent) {
     play_bytes(bytes);
 }
 
+/// 播放指定文本的英语发音（兼容旧签名）。
+/// Linux 下优先经 gst-launch-1.0 的 stdin 内存管道流式播放，其余播放器（pw-play / paplay / mpv）
+/// 使用 `/dev/shm` 临时文件播完即删；Windows 端使用 `%TEMP%` 临时文件经 `mciSendStringW` 播放并在结束后删除。
+pub async fn play_pronunciation(text: &str, accent: Accent) {
+    play_speech(text, accent.into()).await;
+}
+
 /// Try the configured voice sources in order. A transient reset must not make
 /// pronunciation fail outright, so every source gets a bounded retry.
-async fn fetch_audio(clean: &str, accent: Accent) -> Option<Vec<u8>> {
-    let encoded = url_encode(clean);
+async fn fetch_speech_audio(clean: &str, voice: TtsVoice) -> Option<Vec<u8>> {
+    let sources = build_tts_urls(clean, voice);
+    if sources.is_empty() {
+        return None;
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .ok()?;
     let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-    let is_single_word = !clean.contains(' ');
-    let accent_code = match accent {
-        Accent::Uk => "1",
-        Accent::Us => "2",
-    };
-    let tl = match accent {
-        Accent::Uk => "en-GB",
-        Accent::Us => "en-US",
-    };
-    let mut sources = Vec::new();
-    if is_single_word {
-        sources.push(format!(
-            "https://dict.youdao.com/dictvoice?audio={encoded}&type={accent_code}"
-        ));
-    }
-    sources.push(format!(
-        "https://fanyi.baidu.com/gettts?lan=en&text={encoded}&spd=3&source=web&voice={}",
-        if accent == Accent::Uk { "2" } else { "1" }
-    ));
-    if is_single_word {
-        sources.push(format!(
-            "https://dict.youdao.com/dictvoice?audio={encoded}&type={accent_code}"
-        ));
-    }
-    sources.push(format!(
-        "https://translate.google.com/translate_tts?ie=UTF-8&tl={tl}&client=tw-ob&q={encoded}"
-    ));
 
     for url in sources {
         for attempt in 0..2 {
@@ -245,7 +401,7 @@ mod tests {
     #[ignore = "requires network access for the real voice services"]
     fn fetches_real_audio_for_word() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let bytes = runtime.block_on(fetch_audio("Save", Accent::Us));
+        let bytes = runtime.block_on(fetch_speech_audio("Save", TtsVoice::EnUs));
         let bytes = bytes.expect("no voice source returned audio");
         assert!(bytes.len() > 500, "audio too small: {}", bytes.len());
     }
@@ -261,5 +417,37 @@ mod tests {
     fn test_url_encode() {
         assert_eq!(url_encode("hello world"), "hello%20world");
         assert_eq!(url_encode("test&query=1"), "test%26query%3D1");
+    }
+
+    #[test]
+    fn detects_multilingual_voices_and_honors_explicit_hints() {
+        assert_eq!(detect_tts_voice("hello world", Some("auto")), TtsVoice::EnUs);
+        assert_eq!(detect_tts_voice("こんにちは", Some("auto")), TtsVoice::Ja);
+        assert_eq!(detect_tts_voice("안녕하세요", None), TtsVoice::Ko);
+        assert_eq!(detect_tts_voice("你好世界", Some("auto")), TtsVoice::ZhCn);
+        assert_eq!(detect_tts_voice("Bonjour", Some("fr")), TtsVoice::Fr);
+        assert_eq!(detect_tts_voice("Hallo", Some("de")), TtsVoice::De);
+        assert_eq!(detect_tts_voice("Hola", Some("es")), TtsVoice::Es);
+    }
+
+    #[test]
+    fn builds_multilingual_urls_and_truncates_utf8_safely() {
+        let long_cjk = "中".repeat(250);
+        let truncated = truncate_tts_text(&long_cjk, 200);
+        assert_eq!(truncated.chars().count(), 200);
+
+        let uk_urls = build_tts_urls("hello", TtsVoice::EnUk);
+        assert!(uk_urls.iter().any(|u| u.contains("dictvoice") && u.contains("type=1")));
+        assert!(uk_urls.iter().any(|u| u.contains("lan=en") && u.contains("voice=2")));
+
+        let ja_urls = build_tts_urls("東京", TtsVoice::Ja);
+        assert!(ja_urls.iter().any(|u| u.contains("le=jap")));
+        assert!(ja_urls.iter().any(|u| u.contains("lan=jp")));
+        assert!(ja_urls.iter().any(|u| u.contains("tl=ja")));
+
+        let fr_urls = build_tts_urls("bonjour", TtsVoice::Fr);
+        assert!(fr_urls.iter().any(|u| u.contains("le=fr")));
+        assert!(fr_urls.iter().any(|u| u.contains("lan=fra")));
+        assert!(fr_urls.iter().any(|u| u.contains("tl=fr")));
     }
 }

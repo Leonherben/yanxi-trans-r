@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::cache::HistoryEntry;
+use crate::export::ExportFormat;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 use crate::gui::views::{Icon, paint_icon, provider_badge, text_button, theme::ThemePalette};
 
@@ -49,6 +50,7 @@ pub(crate) fn render_history_view(
                     if text_button(ui, "返回", false, palette).clicked() {
                         lock.active_view = ActiveView::Translator;
                         lock.confirm_clear_history = false;
+                        lock.export_feedback = None;
                     }
                     if lock.confirm_clear_history {
                         if text_button(ui, "取消", false, palette).clicked() {
@@ -80,6 +82,58 @@ pub(crate) fn render_history_view(
             if search_resp.changed() {
                 lock.confirm_clear_history = false;
                 lock.request_history_load();
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if text_button(ui, "导出MD", false, palette)
+                    .on_hover_text("导出全部收藏为 Markdown 笔记")
+                    .clicked()
+                {
+                    if let Some(ref tx) = lock.tx_command {
+                        let _ = tx.send(GuiCommand::ExportFavorites {
+                            format: ExportFormat::Markdown,
+                        });
+                    }
+                }
+                if text_button(ui, "导出CSV", false, palette)
+                    .on_hover_text("导出全部收藏为 Anki 兼容 CSV")
+                    .clicked()
+                {
+                    if let Some(ref tx) = lock.tx_command {
+                        let _ = tx.send(GuiCommand::ExportFavorites {
+                            format: ExportFormat::Csv,
+                        });
+                    }
+                }
+                if text_button(ui, "复制MD", false, palette)
+                    .on_hover_text("复制全部收藏 Markdown 到剪贴板")
+                    .clicked()
+                {
+                    if let Some(ref tx) = lock.tx_command {
+                        let _ = tx.send(GuiCommand::CopyFavoritesMarkdown);
+                    }
+                }
+            });
+
+            if let Some(fb) = lock.export_feedback.clone() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let msg_color = if fb.ok { palette.ok } else { palette.err };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&fb.message)
+                                .size(palette.fs_action)
+                                .color(msg_color),
+                        )
+                        .truncate(),
+                    );
+                    if let Some(path) = fb.path {
+                        if text_button(ui, "复制路径", false, palette).clicked() {
+                            ui.ctx().copy_text(path);
+                        }
+                    }
+                });
             }
 
             let entries = lock.history_entries.clone();
@@ -156,12 +210,22 @@ pub(crate) fn render_history_view(
                                                         );
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(format!(
-                                                                    "{trans} · {}→{} · {}",
-                                                                    entry.source_lang,
-                                                                    entry.target_lang,
-                                                                    provider_badge(&entry.provider)
-                                                                ))
+                                                                egui::RichText::new(if entry.preset == crate::models::PromptPreset::Translate {
+                                                                    format!(
+                                                                        "{trans} · {}→{} · {}",
+                                                                        entry.source_lang,
+                                                                        entry.target_lang,
+                                                                        provider_badge(&entry.provider)
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "{trans} · {}→{} · {} · [{}]",
+                                                                        entry.source_lang,
+                                                                        entry.target_lang,
+                                                                        provider_badge(&entry.provider),
+                                                                        entry.preset.label()
+                                                                    )
+                                                                })
                                                                 .size(10.5)
                                                                 .color(palette.sub),
                                                             )
@@ -285,6 +349,8 @@ mod tests {
             source_lang: "en".into(),
             target_lang: "zh-CN".into(),
             provider: "microsoft".into(),
+            preset: crate::models::PromptPreset::Translate,
+            phonetic: None,
             latency_ms: 15.0,
             is_favorite: true,
             last_accessed_at: "2026-11-29 12:00:00".into(),
@@ -391,7 +457,7 @@ mod tests {
         let (output, used) = render(size, TranslationStatus::Idle, ActiveView::History, 0.33, false);
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
         assert!(bounds.contains_rect(used), "{used:?}");
-        for label in ["全部", "收藏", "返回", "清空"] {
+        for label in ["全部", "收藏", "返回", "清空", "导出MD", "导出CSV", "复制MD"] {
             assert!(
                 texts(&output)
                     .iter()
@@ -399,6 +465,50 @@ mod tests {
                 "missing visible {label}"
             );
         }
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn export_buttons_dispatch_commands_and_render_feedback_with_copy_path() {
+        use crate::export::ExportFormat;
+        use crate::gui::state::ExportFeedback;
+
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.active_view = ActiveView::History;
+        state.export_feedback = Some(ExportFeedback {
+            ok: true,
+            message: "已导出 2 条至 yanxi-favorites.md".into(),
+            path: Some("/tmp/yanxi-favorites.md".into()),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+
+        click_control(&mut app, &ctx, "导出MD");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::ExportFavorites {
+                format: ExportFormat::Markdown
+            }
+        ));
+
+        click_control(&mut app, &ctx, "导出CSV");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::ExportFavorites {
+                format: ExportFormat::Csv
+            }
+        ));
+
+        click_control(&mut app, &ctx, "复制MD");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::CopyFavoritesMarkdown
+        ));
+
+        let output = interaction_frame(&mut app, &ctx, vec![]);
+        assert!(texts(&output).iter().any(|(t, _)| t == "复制路径"));
         output.drop_without_applying_deltas();
     }
 }

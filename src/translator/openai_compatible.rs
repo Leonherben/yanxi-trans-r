@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::config::ProviderConfig;
-use crate::models::{TranslationRequest, TranslationResult};
+use crate::models::{PromptPreset, TranslationRequest, TranslationResult};
 
 pub struct OpenAICompatibleTranslator {
     config: ProviderConfig,
@@ -136,10 +136,42 @@ impl OpenAICompatibleTranslator {
 
     fn build_messages(&self, req: &TranslationRequest) -> Vec<Value> {
         let clean = req.clean_text();
-        let mut prompt = format!(
-            "Please translate the following text from {} into {}.\nOriginal text:\n{}",
-            req.source_lang, req.target_lang, clean
-        );
+        let (system_prompt, mut prompt) = match req.preset {
+            PromptPreset::Translate => (
+                self.config.system_prompt.clone(),
+                format!(
+                    "Please translate the following text from {} into {}.\nOriginal text:\n{}",
+                    req.source_lang, req.target_lang, clean
+                ),
+            ),
+            PromptPreset::Academic => (
+                "You are an academic translator and technical editor. Produce accurate, formal, concise scholarly prose in the requested target language while preserving domain terminology. Output ONLY the translated text without greetings or conversational filler.".to_string(),
+                format!(
+                    "Translate the following academic/technical text from {} into {} with precise terminology and formal scholarly register:\n\n{}",
+                    req.source_lang, req.target_lang, clean
+                ),
+            ),
+            PromptPreset::Polish => {
+                let target_desc = if req.target_lang == "auto" {
+                    "its original language".to_string()
+                } else {
+                    req.target_lang.clone()
+                };
+                (
+                    "You are a native-level writing editor. Improve clarity, natural phrasing, and flow while preserving the exact original meaning. Output ONLY the polished text without explanations or quotes.".to_string(),
+                    format!(
+                        "Polish and refine the following text into natural, idiomatic {target_desc} (translate first if needed while preserving meaning):\n\n{clean}"
+                    ),
+                )
+            }
+            PromptPreset::Explain => (
+                "You are a bilingual terminology and language tutor. Reply in the requested target language using concise Markdown (core meaning, brief etymology/domain context if helpful, and 1-2 short example sentences). Be concise and structured.".to_string(),
+                format!(
+                    "Explain the meaning, domain usage, and nuance of the following text in {}:\n\n{}",
+                    req.target_lang, clean
+                ),
+            ),
+        };
 
         if let Some(ref ctx) = req.context {
             prompt.push_str(&format!("\n\nContext information for reference:\n{ctx}"));
@@ -148,7 +180,7 @@ impl OpenAICompatibleTranslator {
         vec![
             serde_json::json!({
                 "role": "system",
-                "content": self.config.system_prompt
+                "content": system_prompt
             }),
             serde_json::json!({
                 "role": "user",
@@ -191,6 +223,7 @@ impl OpenAICompatibleTranslator {
             from_cache: false,
             phonetic: None,
             detected_lang: None,
+            preset: req.preset,
         }
     }
 
@@ -496,5 +529,53 @@ mod tests {
         let res = translator.parse_non_stream_body(&req, &body, Instant::now());
         assert!(res.is_success());
         assert_eq!(res.translated_text, "你好");
+    }
+
+    #[test]
+    fn build_messages_routes_all_prompt_presets() {
+        let translator = OpenAICompatibleTranslator::new(ProviderConfig {
+            system_prompt: "Custom translate prompt".into(),
+            ..ProviderConfig::default()
+        });
+
+        let translate_msgs = translator.build_messages(&TranslationRequest::with_langs(
+            "Hello", "en", "zh-CN",
+        ));
+        assert_eq!(translate_msgs[0]["content"], "Custom translate prompt");
+
+        let academic_msgs = translator.build_messages(
+            &TranslationRequest::with_langs("Attention is all you need", "en", "zh-CN")
+                .with_preset(PromptPreset::Academic),
+        );
+        assert!(academic_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("academic translator"));
+
+        let polish_auto_msgs = translator.build_messages(
+            &TranslationRequest::with_langs("Text to polish", "auto", "auto")
+                .with_preset(PromptPreset::Polish),
+        );
+        assert!(polish_auto_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("native-level writing editor"));
+        assert!(polish_auto_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("its original language"));
+
+        let explain_msgs = translator.build_messages(
+            &TranslationRequest::with_langs("gradient descent", "en", "zh-CN")
+                .with_preset(PromptPreset::Explain),
+        );
+        assert!(explain_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("bilingual terminology"));
+        assert!(explain_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Explain the meaning"));
     }
 }

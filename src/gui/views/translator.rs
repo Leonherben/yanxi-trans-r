@@ -8,7 +8,8 @@ use crate::gui::views::{
     footer_row, footer_star_button, markdown::build_markdown_layout_job, pane_footer_rect,
     record_control, text_button, theme::ThemePalette,
 };
-use crate::tts::{Accent, has_english_text};
+use crate::models::PromptPreset;
+use crate::tts::{TtsVoice, detect_tts_voice};
 
 pub(crate) fn render_translator_view(
     ui: &mut egui::Ui,
@@ -108,20 +109,14 @@ pub(crate) fn render_translator_view(
                             lock.fallback_notice = None;
                             lock.status = TranslationStatus::Idle;
                         }
-                        if has_english_text(&lock.edit_text) {
-                            if text_button(ui, "US", false, palette)
-                                .on_hover_text("美音")
-                                .clicked()
-                            {
-                                lock.play_tts(&lock.edit_text, Accent::Us);
-                            }
-                            if text_button(ui, "UK", false, palette)
-                                .on_hover_text("英音")
-                                .clicked()
-                            {
-                                lock.play_tts(&lock.edit_text, Accent::Uk);
-                            }
-                        }
+                        render_tts_buttons(
+                            ui,
+                            lock,
+                            &lock.edit_text,
+                            Some(&lock.source_lang),
+                            "朗读原文",
+                            palette,
+                        );
                     }
                 });
             });
@@ -174,7 +169,33 @@ pub(crate) fn render_translator_view(
         egui::UiBuilder::new().max_rect(translation_rect.shrink2(egui::vec2(12.0, 2.0))),
         |ui| {
             let footer_rect = pane_footer_rect(ui.max_rect());
-            let scroll_h = (footer_rect.top() - ui.max_rect().top() - 4.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.set_height(20.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for preset in PromptPreset::ALL {
+                    let active = lock.active_preset == preset;
+                    let enabled = !preset.requires_llm() || lock.active_provider != "microsoft";
+                    let resp = preset_pill(ui, preset, active, enabled, palette);
+                    let tip = if !enabled {
+                        "此模式需要切换至大模型引擎（如 DeepSeek / OpenAI / GLM / Ollama）"
+                    } else {
+                        match preset {
+                            PromptPreset::Translate => "标准翻译模式",
+                            PromptPreset::Academic => "学术论文翻译（保留专有名词与严谨句式）",
+                            PromptPreset::Polish => "母语级地道润色改写",
+                            PromptPreset::Explain => "词典式结构化释义、用法与例句",
+                        }
+                    };
+                    if resp.on_hover_text(tip).clicked() && enabled && lock.active_preset != preset {
+                        lock.active_preset = preset;
+                        if !lock.edit_text.trim().is_empty() {
+                            trigger_retranslate = true;
+                        }
+                    }
+                }
+            });
+            ui.add_space(2.0);
+            let scroll_h = (footer_rect.top() - ui.cursor().top() - 2.0).max(0.0);
             egui::ScrollArea::vertical()
                 .id_salt("translation_content_scroll")
                 // The default minimum scroll height exceeds a compact pane's
@@ -251,7 +272,7 @@ pub(crate) fn render_translator_view(
                             if text_button(ui, "重试", true, palette).clicked() {
                                 trigger_retranslate = true;
                             }
-                            if lock.active_provider != "microsoft" {
+                            if lock.active_provider != "microsoft" && !lock.active_preset.requires_llm() {
                                 let retry_src = if !lock.edit_text.trim().is_empty() {
                                     lock.edit_text.clone()
                                 } else {
@@ -314,20 +335,14 @@ pub(crate) fn render_translator_view(
                                 }
                             }
                         }
-                        if has_english_text(&result.translated_text) {
-                            if text_button(ui, "US", false, palette)
-                                .on_hover_text("美音")
-                                .clicked()
-                            {
-                                lock.play_tts(&result.translated_text, Accent::Us);
-                            }
-                            if text_button(ui, "UK", false, palette)
-                                .on_hover_text("英音")
-                                .clicked()
-                            {
-                                lock.play_tts(&result.translated_text, Accent::Uk);
-                            }
-                        }
+                        render_tts_buttons(
+                            ui,
+                            lock,
+                            &result.translated_text,
+                            Some(&result.target_lang),
+                            "朗读译文",
+                            palette,
+                        );
                     }
                 });
             });
@@ -340,6 +355,82 @@ pub(crate) fn render_translator_view(
     }
 
     trigger_retranslate
+}
+
+fn render_tts_buttons(
+    ui: &mut egui::Ui,
+    lock: &SharedPopupState,
+    text: &str,
+    lang_hint: Option<&str>,
+    hover_prefix: &str,
+    palette: &ThemePalette,
+) {
+    if !text.chars().any(char::is_alphanumeric) {
+        return;
+    }
+    match detect_tts_voice(text, lang_hint) {
+        TtsVoice::EnUs | TtsVoice::EnUk => {
+            if text_button(ui, "US", false, palette)
+                .on_hover_text(format!("{hover_prefix}（美音）"))
+                .clicked()
+            {
+                lock.play_tts_voice(text, TtsVoice::EnUs);
+            }
+            if text_button(ui, "UK", false, palette)
+                .on_hover_text(format!("{hover_prefix}（英音）"))
+                .clicked()
+            {
+                lock.play_tts_voice(text, TtsVoice::EnUk);
+            }
+        }
+        voice => {
+            if text_button(ui, "朗读", false, palette)
+                .on_hover_text(hover_prefix)
+                .clicked()
+            {
+                lock.play_tts_voice(text, voice);
+            }
+        }
+    }
+}
+
+fn preset_pill(
+    ui: &mut egui::Ui,
+    preset: PromptPreset,
+    active: bool,
+    enabled: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let color = if !enabled {
+        palette.faint
+    } else if active {
+        palette.active
+    } else {
+        palette.sub
+    };
+    let galley = ui.painter().layout_no_wrap(
+        preset.label().to_owned(),
+        egui::FontId::proportional((palette.fs_action - 0.5).max(10.0)),
+        color,
+    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x + 12.0, 18.0), sense);
+    record_control(ui, &format!("preset_{}", preset.as_key()), rect);
+    if ui.is_rect_visible(rect) {
+        if active && enabled {
+            ui.painter().rect_filled(rect, 5.0, palette.active_fill);
+        } else if enabled && resp.hovered() {
+            ui.painter().rect_filled(rect, 5.0, palette.fill);
+        }
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, color);
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -652,11 +743,18 @@ mod tests {
             }
         }
         let text = texts(&output);
+        let source_footer_rect = control_rect(&ctx, "source_footer");
+        let preset_translate_rect = control_rect(&ctx, "preset_translate");
         for (label, rect) in &text {
             let expected_y = match label.as_str() {
                 "自动" | "中" => Some(header_y),
-                "收起原文" | "清空" | "复制" | "翻译" => {
-                    Some(control_rect(&ctx, "source_footer").center().y)
+                "收起原文" | "清空" | "复制" => Some(source_footer_rect.center().y),
+                "翻译" => {
+                    if preset_translate_rect.intersects(*rect) {
+                        Some(preset_translate_rect.center().y)
+                    } else {
+                        Some(source_footer_rect.center().y)
+                    }
                 }
                 "复制译文" | "0 ms" => {
                     Some(control_rect(&ctx, "translation_footer").center().y)
@@ -739,5 +837,73 @@ mod tests {
                 .any(|(value, rect)| value == "复制译文" && bounds.contains_rect(*rect))
         );
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn preset_pills_disable_llm_modes_for_microsoft_and_trigger_retranslate_for_llm() {
+        use crate::models::PromptPreset;
+
+        let mut config = AppConfig::default();
+        let mut ms_state = SharedPopupState::new(&config);
+        ms_state.edit_text = "attention mechanism".into();
+        let (tx_ms, mut rx_ms) = tokio::sync::mpsc::unbounded_channel();
+        ms_state.tx_command = Some(tx_ms);
+        let (mut ms_app, ms_ctx) = interactive_app(config.clone(), ms_state);
+        click_control(&mut ms_app, &ms_ctx, "preset_academic");
+        assert_eq!(
+            ms_app.state_arc_for_test().lock().unwrap().active_preset,
+            PromptPreset::Translate
+        );
+        assert!(rx_ms.try_recv().is_err());
+
+        config.active_provider = "deepseek".into();
+        let mut llm_state = SharedPopupState::new(&config);
+        llm_state.edit_text = "attention mechanism".into();
+        let (tx_llm, mut rx_llm) = tokio::sync::mpsc::unbounded_channel();
+        llm_state.tx_command = Some(tx_llm);
+        let (mut llm_app, llm_ctx) = interactive_app(config, llm_state);
+        click_control(&mut llm_app, &llm_ctx, "preset_academic");
+        assert_eq!(
+            llm_app.state_arc_for_test().lock().unwrap().active_preset,
+            PromptPreset::Academic
+        );
+        assert!(matches!(
+            rx_llm.try_recv().unwrap(),
+            GuiCommand::Translate {
+                preset: PromptPreset::Academic,
+                provider,
+                ..
+            } if provider == "deepseek"
+        ));
+    }
+
+    #[test]
+    fn multilingual_tts_renders_langdu_button_and_dispatches_detected_voice() {
+        use crate::tts::TtsVoice;
+
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.edit_text = "東京タワー".into();
+        state.source_lang = "ja".into();
+        state.target_lang = "zh-CN".into();
+        state.status = TranslationStatus::Success(TranslationResult {
+            original_text: "東京タワー".into(),
+            translated_text: "东京塔".into(),
+            source_lang: "ja".into(),
+            target_lang: "zh-CN".into(),
+            phonetic: Some("/test/".into()),
+            ..TranslationResult::error("東京タワー", "unused", "microsoft")
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+        click_control(&mut app, &ctx, "朗读");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::PlayTts {
+                voice: TtsVoice::Ja | TtsVoice::ZhCn,
+                ..
+            }
+        ));
     }
 }
