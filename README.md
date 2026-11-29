@@ -1,8 +1,8 @@
 # 言蹊翻译 (Yanxi-Trans-R)
 
-> 版本 **0.6.0**，新增 **本地翻译历史与收藏**（SQLite 迁移保留旧缓存）、**OpenAI 兼容通道 SSE 流式输出与实时中断**、**Linux SNI 系统托盘** 与双平台对齐托盘菜单。
+> 版本 **0.7.0**，新增 **主题切换与字号缩放（跟随系统 / 浅色 / 深色）**、**引擎失败自动回退与微软一键重试**、**轻量级 Markdown 译文排版**、**双平台开机自启**、以及 **CLI IPC 动作指令与 Wayland `wl-paste` 选区兜底**。
 >
-> *前序版本（0.5.9 ~ 0.5.12）*：单一 `yanxi` 程序、应用 Logo、GUI 三层拆分与双平台 `clippy -D warnings` 门禁。
+> *前序版本（0.5.9 ~ 0.6.0）*：本地历史收藏、OpenAI 兼容 SSE 流式输出与打断、Linux SNI 托盘、GUI 三层拆分与双平台 CI 门禁。
 
 <div align="center">
 
@@ -23,10 +23,11 @@
 ## 🌟 核心特性
 
 - ⚡ **极致轻量 & 零依赖**：单文件原生纯 Rust 可执行程序 `yanxi`，无需 Python 环境及 Qt/PySide6 依赖库。
-- 🪟 **原生桌面极简悬浮弹窗**：基于 `eframe`/`egui` 打造的极简浅色悬浮窗，默认「按需划词」模式（平时划选静默不打扰，`Alt+Q` 唤醒后划选连续翻译，点空白处自动收起），同时支持「划选翻译」与「手动模式」。
+- 🪟 **原生桌面极简悬浮弹窗**：基于 `eframe`/`egui` 打造，支持 **浅色 / 深色 / 跟随系统** 主题与 `12`–`20 px` 译文字号无级调节；默认「按需划词」模式（平时划选静默不打扰，`Alt+Q` 唤醒后划选连续翻译，点空白处自动收起），同时支持「划选翻译」与「手动模式」。
 - 📌 **图钉置顶与顺滑拖拽**：未 Pin 时为普通窗口层级，点击外部或失焦自动收起；开启 Pin 后真正置顶（`AlwaysOnTop`）并固定位置与尺寸，重启自动恢复。
-- 🎯 **零轮询全局取词**：Linux 基于 X11 XFixes 事件驱动；Windows 支持 UI Automation 优先取词与保护性剪贴板回退。
-- 🌐 **微软官方免 Key 极速通道 + 兼容大模型（支持 SSE 流式）**：开箱即用走微软网页通道（支持音标与自动语种识别），并在设置页内支持 DeepSeek、OpenAI、智谱 GLM、本地 Ollama 等任意 OpenAI 兼容接口及 SSE 流式逐字输出、快速切换打断。
+- 🎯 **零轮询全局取词与 CLI IPC 控制**：Linux 基于 X11 XFixes 事件驱动、Windows 支持 UIA 优先与剪贴板回退；支持 `--toggle` / `--translate-selection` / `--translate-clipboard` / `--history` / `--hidden` CLI 动作指令与 Wayland `wl-paste` 兜底，方便桌面快捷键直接调用。
+- 🌐 **微软官方免 Key 极速通道 + 兼容大模型（SSE 流式 + 失败自动回退）**：开箱即用走微软网页通道（支持音标与自动语种识别），并在设置页内支持 DeepSeek、OpenAI、智谱 GLM、本地 Ollama 等任意 OpenAI 兼容接口；支持 SSE 流式输出、轻量 Markdown 译文渲染（标题/列表/加粗/代码块，纯文本复制不变），并可开启主引擎失败自动回退微软及「用微软翻译重试」。
+- 🚀 **双平台开机自启**：设置页一键开启自启（Linux 自动生成 `.desktop --hidden`，Windows 写入当前用户注册表 `Run` 项，无需管理员权限）。
 - 📄 **学术双栏 PDF 跨行断词自动修复**：自动合并双栏论文复制产生的连字符跨行断词（如 `convo-\n lutional` → `convolutional`）。
 - ⭐ **毫秒级 SQLite 本地缓存与历史收藏**：命中翻译 ~0ms 响应，支持浏览历史记录、关键词搜索、星标收藏与仅清空非收藏条目。
 - 🔔 **双平台原生系统托盘**：Windows 原生托盘与 Linux 纯 Rust SNI 托盘菜单统一对齐（显示/隐藏、选词模式切换、翻译历史、设置、退出）。
@@ -41,9 +42,29 @@
 
 运行时可选依赖：
 
+- `wl-clipboard`（`wl-paste`）：Wayland 桌面下通过 `yanxi --translate-selection` / `--translate-clipboard` 抓取选区/剪贴板（强烈推荐 Wayland 用户安装）
 - `xsel`：部分应用不按 ICCCM 返回选区时的回退取词（可选）
 - GStreamer（`gst-launch-1.0`）、PipeWire（`pw-play`）、PulseAudio（`paplay`）、`mpv` 任一即可用于发音
 - 中文字体：Noto Sans CJK、文泉驿、HarmonyOS Sans 等任意系统中文字体
+
+### 2. Wayland / 自定义快捷键 CLI 工作流
+
+在纯 Wayland 合成器（如 GNOME Wayland、Hyprland、Sway、KDE Wayland）中，全局热键建议在桌面/合成器快捷键设置中直接绑定 `yanxi` CLI 动作指令：
+
+```bash
+# 推荐：开机或登录时静默常驻后台（如已有实例则不会重复弹出窗口）
+yanxi --hidden
+
+# 绑定全局快捷键：抓取当前选区（X11 PRIMARY 或 Wayland wl-paste --primary）并立即翻译
+yanxi --translate-selection
+
+# 绑定全局快捷键：抓取剪贴板文本并翻译
+yanxi --translate-clipboard
+
+# 绑定全局快捷键：切换悬浮窗显示/隐藏，或直接打开翻译历史页
+yanxi --toggle
+yanxi --history
+```
 
 构建依赖（Debian/Ubuntu）：
 
@@ -59,7 +80,7 @@ sudo dnf install gcc make pkg-config libX11-devel libxkbcommon-devel \
   mesa-libGL-devel xsel gstreamer1-plugins-base google-noto-sans-cjk-fonts
 ```
 
-### 2. 构建与安装
+### 3. 构建与安装
 
 ```bash
 git clone https://github.com/Leonherben/yanxi-trans-r.git
