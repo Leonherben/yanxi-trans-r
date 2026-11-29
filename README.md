@@ -1,8 +1,8 @@
 # 言蹊翻译 (Yanxi-Trans-R)
 
-> 版本 **0.5.12**，单一桌面程序 `yanxi`，内部 GUI 拆分收口为控制器、纯视图与原生平台三层架构，同步开启双平台 `clippy -D warnings` 门禁。
+> 版本 **0.6.0-rc.1**，新增 **本地翻译历史与收藏**（SQLite 迁移保留旧缓存）、**OpenAI 兼容通道 SSE 流式输出与实时中断**、**Linux SNI 系统托盘** 与双平台对齐托盘菜单。
 >
-> *前序版本（0.5.9 ~ 0.5.11）*：移除独立 CLI 与 `-gui` 后缀、新增「下自成蹊」Logo、修复 Windows 隐藏控制台、无边框 HiDPI 窗口尺寸、热键置顶唤出、系统托盘交互与中文字体检测。
+> *前序版本（0.5.9 ~ 0.5.12）*：单一 `yanxi` 程序、应用 Logo、GUI 三层拆分与双平台 `clippy -D warnings` 门禁。
 
 <div align="center">
 
@@ -26,9 +26,10 @@
 - 🪟 **原生桌面极简悬浮弹窗**：基于 `eframe`/`egui` 打造的极简浅色悬浮窗，默认「按需划词」模式（平时划选静默不打扰，`Alt+Q` 唤醒后划选连续翻译，点空白处自动收起），同时支持「划选翻译」与「手动模式」。
 - 📌 **图钉置顶与顺滑拖拽**：未 Pin 时为普通窗口层级，点击外部或失焦自动收起；开启 Pin 后真正置顶（`AlwaysOnTop`）并固定位置与尺寸，重启自动恢复。
 - 🎯 **零轮询全局取词**：Linux 基于 X11 XFixes 事件驱动；Windows 支持 UI Automation 优先取词与保护性剪贴板回退。
-- 🌐 **微软官方免 Key 极速通道 + 兼容大模型**：开箱即用走微软网页通道（支持音标与自动语种识别），并在设置页内支持 DeepSeek、OpenAI、智谱 GLM、本地 Ollama 等任意 OpenAI 兼容接口。
+- 🌐 **微软官方免 Key 极速通道 + 兼容大模型（支持 SSE 流式）**：开箱即用走微软网页通道（支持音标与自动语种识别），并在设置页内支持 DeepSeek、OpenAI、智谱 GLM、本地 Ollama 等任意 OpenAI 兼容接口及 SSE 流式逐字输出、快速切换打断。
 - 📄 **学术双栏 PDF 跨行断词自动修复**：自动合并双栏论文复制产生的连字符跨行断词（如 `convo-\n lutional` → `convolutional`）。
-- ⚡ **毫秒级 SQLite 本地缓存**：命中翻译 ~0ms 响应，表结构与原版完全兼容。
+- ⭐ **毫秒级 SQLite 本地缓存与历史收藏**：命中翻译 ~0ms 响应，支持浏览历史记录、关键词搜索、星标收藏与仅清空非收藏条目。
+- 🔔 **双平台原生系统托盘**：Windows 原生托盘与 Linux 纯 Rust SNI 托盘菜单统一对齐（显示/隐藏、选词模式切换、翻译历史、设置、退出）。
 
 ---
 
@@ -36,7 +37,7 @@
 
 ### 1. 环境依赖（Linux X11 / XWayland）
 
-> 提示：Linux 下划词监听、全局热键与窗口定位依赖 X11 / XWayland；若在 Wayland 会话下遇到窗口或取词异常，可通过 `WINIT_UNIX_BACKEND=x11 yanxi` 启动。
+> 提示：Linux 下划词监听、全局热键与窗口定位依赖 X11 / XWayland；若在 Wayland 会话下遇到窗口或取词异常，可通过 `WINIT_UNIX_BACKEND=x11 yanxi` 启动。Linux 系统托盘基于 Freedesktop/KDE SNI（StatusNotifierItem），KDE / XFCE / Waybar 等原生支持；GNOME 桌面需启用 `AppIndicator and KStatusNotifierItem Support` 扩展（无托盘宿主时程序仍可正常以无托盘模式运行）。
 
 运行时可选依赖：
 
