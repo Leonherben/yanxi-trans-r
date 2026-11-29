@@ -1,6 +1,44 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcCommand {
+    Activate,
+    Toggle,
+    TranslateSelection,
+    TranslateClipboard,
+    ShowHistory,
+}
+
+impl IpcCommand {
+    pub fn as_wire(self) -> &'static [u8] {
+        match self {
+            Self::Activate => b"ACTIVATE\n",
+            Self::Toggle => b"TOGGLE\n",
+            Self::TranslateSelection => b"TRANSLATE_SELECTION\n",
+            Self::TranslateClipboard => b"TRANSLATE_CLIPBOARD\n",
+            Self::ShowHistory => b"SHOW_HISTORY\n",
+        }
+    }
+
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        let trimmed = bytes.trim_ascii();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed {
+            b"ACTIVATE" => Some(Self::Activate),
+            b"TOGGLE" => Some(Self::Toggle),
+            b"TRANSLATE_SELECTION" => Some(Self::TranslateSelection),
+            b"TRANSLATE_CLIPBOARD" => Some(Self::TranslateClipboard),
+            b"SHOW_HISTORY" => Some(Self::ShowHistory),
+            _ => Some(Self::Activate),
+        }
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     use std::path::PathBuf;
+
+    use super::IpcCommand;
 
     pub struct SingleInstance {
         socket_path: PathBuf,
@@ -16,6 +54,20 @@ mod platform {
         pub fn check(
             app_name: &str,
         ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
+            Self::check_with_command(app_name, IpcCommand::Activate)
+        }
+
+        pub fn check_with_command(
+            app_name: &str,
+            cmd: IpcCommand,
+        ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
+            Self::check_or_send(app_name, Some(cmd))
+        }
+
+        pub fn check_or_send(
+            app_name: &str,
+            cmd: Option<IpcCommand>,
+        ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
             let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
@@ -29,8 +81,10 @@ mod platform {
 
             // 1. 尝试连接已存在的 Socket
             if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket_path) {
-                use std::io::Write;
-                let _ = stream.write_all(b"ACTIVATE\n");
+                if let Some(cmd) = cmd {
+                    use std::io::Write;
+                    let _ = stream.write_all(cmd.as_wire());
+                }
                 return Ok(InstanceCheck::AlreadyRunning);
             }
 
@@ -49,6 +103,13 @@ mod platform {
         where
             F: Fn() + Send + 'static,
         {
+            self.listen_commands(move |_| on_activate());
+        }
+
+        pub fn listen_commands<F>(&mut self, on_command: F)
+        where
+            F: Fn(IpcCommand) + Send + 'static,
+        {
             if let Some(listener) = self._listener.take() {
                 std::thread::Builder::new()
                     .name("yanxi-ipc-listener".into())
@@ -57,10 +118,10 @@ mod platform {
                         // 设置阻塞模式用于工作线程
                         let _ = listener.set_nonblocking(false);
                         for mut s in listener.incoming().flatten() {
-                            let mut buf = [0u8; 64];
+                            let mut buf = [0u8; 128];
                             if let Ok(n) = s.read(&mut buf) {
-                                if &buf[..n] == b"ACTIVATE\n" || n > 0 {
-                                    on_activate();
+                                if let Some(cmd) = IpcCommand::from_wire(&buf[..n]) {
+                                    on_command(cmd);
                                 }
                             }
                         }
@@ -94,6 +155,8 @@ mod platform {
         PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows::core::{HSTRING, HRESULT};
+
+    use super::IpcCommand;
 
     struct PipeHandle(HANDLE);
 
@@ -131,7 +194,7 @@ mod platform {
         format!(r"\\.\pipe\yanxi-{app_name}-{}", &digest[..12])
     }
 
-    fn try_activate_pipe(pipe_wide: &HSTRING) -> Result<bool, windows::core::Error> {
+    fn try_send_pipe(pipe_wide: &HSTRING, cmd: Option<IpcCommand>) -> Result<bool, windows::core::Error> {
         let access = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
         let open = || unsafe {
             CreateFileW(
@@ -168,10 +231,12 @@ mod platform {
         };
 
         let guard = PipeHandle(handle);
-        let mut written = 0u32;
-        unsafe {
-            let _ = WriteFile(guard.0, Some(b"ACTIVATE\n"), Some(&mut written), None);
-            let _ = FlushFileBuffers(guard.0);
+        if let Some(cmd) = cmd {
+            let mut written = 0u32;
+            unsafe {
+                let _ = WriteFile(guard.0, Some(cmd.as_wire()), Some(&mut written), None);
+                let _ = FlushFileBuffers(guard.0);
+            }
         }
         Ok(true)
     }
@@ -180,9 +245,23 @@ mod platform {
         pub fn check(
             app_name: &str,
         ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
+            Self::check_with_command(app_name, IpcCommand::Activate)
+        }
+
+        pub fn check_with_command(
+            app_name: &str,
+            cmd: IpcCommand,
+        ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
+            Self::check_or_send(app_name, Some(cmd))
+        }
+
+        pub fn check_or_send(
+            app_name: &str,
+            cmd: Option<IpcCommand>,
+        ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
             let pipe_wide = HSTRING::from(scoped_pipe_name(app_name));
 
-            if try_activate_pipe(&pipe_wide)? {
+            if try_send_pipe(&pipe_wide, cmd)? {
                 return Ok(InstanceCheck::AlreadyRunning);
             }
 
@@ -201,7 +280,7 @@ mod platform {
 
             if handle.is_invalid() {
                 let err = unsafe { GetLastError() };
-                if err == ERROR_ACCESS_DENIED && try_activate_pipe(&pipe_wide)? {
+                if err == ERROR_ACCESS_DENIED && try_send_pipe(&pipe_wide, cmd)? {
                     return Ok(InstanceCheck::AlreadyRunning);
                 }
                 return Err(format!("创建 Windows 命名管道失败: {err:?}").into());
@@ -215,6 +294,13 @@ mod platform {
         pub fn listen_activations<F>(&mut self, on_activate: F)
         where
             F: Fn() + Send + 'static,
+        {
+            self.listen_commands(move |_| on_activate());
+        }
+
+        pub fn listen_commands<F>(&mut self, on_command: F)
+        where
+            F: Fn(IpcCommand) + Send + 'static,
         {
             if let Some(handle) = self.handle.take() {
                 std::thread::Builder::new()
@@ -231,13 +317,15 @@ mod platform {
                                 Err(_) => break,
                             }
 
-                            let mut buf = [0u8; 64];
+                            let mut buf = [0u8; 128];
                             let mut read = 0u32;
                             let ok = unsafe {
                                 ReadFile(pipe.0, Some(&mut buf), Some(&mut read), None).is_ok()
                             };
                             if ok && read > 0 {
-                                on_activate();
+                                if let Some(cmd) = IpcCommand::from_wire(&buf[..read as usize]) {
+                                    on_command(cmd);
+                                }
                             }
 
                             unsafe {
@@ -252,3 +340,31 @@ mod platform {
 }
 
 pub use platform::{InstanceCheck, SingleInstance};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_command_round_trips_wire_protocol() {
+        for cmd in [
+            IpcCommand::Activate,
+            IpcCommand::Toggle,
+            IpcCommand::TranslateSelection,
+            IpcCommand::TranslateClipboard,
+            IpcCommand::ShowHistory,
+        ] {
+            assert_eq!(IpcCommand::from_wire(cmd.as_wire()), Some(cmd));
+        }
+        assert_eq!(
+            IpcCommand::from_wire(b"  TOGGLE\r\n "),
+            Some(IpcCommand::Toggle)
+        );
+        assert_eq!(
+            IpcCommand::from_wire(b"UNKNOWN_LEGACY_MSG\n"),
+            Some(IpcCommand::Activate)
+        );
+        assert_eq!(IpcCommand::from_wire(b""), None);
+        assert_eq!(IpcCommand::from_wire(b" \r\n "), None);
+    }
+}

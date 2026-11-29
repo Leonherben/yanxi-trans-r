@@ -1,11 +1,14 @@
 pub(crate) mod history;
+pub(crate) mod markdown;
 pub(crate) mod settings;
+pub(crate) mod theme;
 pub(crate) mod translator;
 
 use eframe::egui;
 
-use crate::config::{AppConfig, SelectionMode};
+use crate::config::{AppConfig, SelectionMode, provider_display_name};
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
+use theme::ThemePalette;
 
 pub(crate) const HEADER_HEIGHT: f32 = 28.0;
 pub(crate) const FOOTER_HEIGHT: f32 = 24.0;
@@ -17,26 +20,6 @@ pub(crate) struct HeaderEvents {
     pub drag_started: bool,
     pub drag_active: bool,
     pub drag_stopped: bool,
-}
-
-pub(crate) mod theme {
-    use eframe::egui::Color32;
-
-    pub const SURFACE: Color32 = Color32::WHITE;
-    pub const INK: Color32 = Color32::from_rgb(17, 24, 39);
-    pub const SUB: Color32 = Color32::from_rgb(107, 114, 128);
-    pub const FAINT: Color32 = Color32::from_rgb(156, 163, 175);
-    pub const LINE: Color32 = Color32::from_rgb(233, 234, 236);
-    pub const LINE_STRONG: Color32 = Color32::from_rgb(223, 225, 229);
-    pub const FILL: Color32 = Color32::from_rgb(245, 246, 248);
-    pub const ACTIVE_FILL: Color32 = Color32::from_rgb(219, 234, 254);
-    pub const ACTIVE: Color32 = Color32::from_rgb(37, 99, 235);
-    pub const OK: Color32 = Color32::from_rgb(16, 185, 129);
-    pub const ERR: Color32 = Color32::from_rgb(239, 68, 68);
-
-    pub const FS_ACTION: f32 = 11.5;
-    pub const FS_BODY: f32 = 12.5;
-    pub const FS_TRANS: f32 = 16.0;
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +37,7 @@ pub(crate) fn render_header_bar(
     lock: &mut SharedPopupState,
     config: &mut AppConfig,
     has_drag_anchor: bool,
+    palette: &ThemePalette,
 ) -> HeaderEvents {
     let mut events = HeaderEvents::default();
     let is_pinned = lock.is_pinned;
@@ -71,10 +55,19 @@ pub(crate) fn render_header_bar(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-                    if language_selector(ui, "source", &mut source_lang, true).changed() {
+                    if language_selector(ui, "source", &mut source_lang, true, palette).changed() {
                         events.trigger_retranslate = true;
                     }
-                    if icon_button(ui, Icon::Swap, false, true, "互换源语言与目标语言").clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Swap,
+                        false,
+                        true,
+                        "互换源语言与目标语言",
+                        palette,
+                    )
+                    .clicked()
+                    {
                         // Commit dropdown edits before asking state to resolve auto.
                         lock.source_lang = source_lang.clone();
                         lock.target_lang = target_lang.clone();
@@ -88,12 +81,21 @@ pub(crate) fn render_header_bar(
                         let _ = config.save();
                         sync_worker_config(lock, config);
                     }
-                    if language_selector(ui, "target", &mut target_lang, false).changed() {
+                    if language_selector(ui, "target", &mut target_lang, false, palette).changed() {
                         events.trigger_retranslate = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if icon_button(ui, Icon::Close, false, true, "收起浮窗 (Alt+Q 呼出)").clicked() {
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            false,
+                            true,
+                            "收起浮窗 (Alt+Q 呼出)",
+                            palette,
+                        )
+                        .clicked()
+                        {
                             lock.hide_explicit();
                         }
                         if icon_button(
@@ -102,6 +104,7 @@ pub(crate) fn render_header_bar(
                             show_settings,
                             true,
                             "管理翻译服务、取词模式与快捷键",
+                            palette,
                         )
                         .clicked()
                         {
@@ -114,10 +117,20 @@ pub(crate) fn render_header_bar(
                             if lock.active_view == ActiveView::Settings {
                                 let active_p = lock.active_provider.clone();
                                 lock.load_provider_settings(config, &active_p);
+                                if let Some(ref tx) = lock.tx_command {
+                                    let _ = tx.send(GuiCommand::RefreshAutostart);
+                                }
                             }
                         }
-                        if icon_button(ui, Icon::History, show_history, true, "翻译历史与收藏")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            Icon::History,
+                            show_history,
+                            true,
+                            "翻译历史与收藏",
+                            palette,
+                        )
+                        .clicked()
                         {
                             lock.active_view = if show_history {
                                 ActiveView::Translator
@@ -134,7 +147,7 @@ pub(crate) fn render_header_bar(
                         } else {
                             "固定在最上方（置顶、固定位置且不自动隐藏）"
                         };
-                        if icon_button(ui, Icon::Pin, is_pinned, true, pin_tip).clicked() {
+                        if icon_button(ui, Icon::Pin, is_pinned, true, pin_tip, palette).clicked() {
                             events.toggle_pin = true;
                         }
                         // Only the gap between language controls and tools drags.
@@ -159,7 +172,7 @@ pub(crate) fn render_header_bar(
     ui.painter().hline(
         ui.max_rect().x_range(),
         header_bottom,
-        egui::Stroke::new(1.0, theme::LINE),
+        egui::Stroke::new(1.0, palette.line),
     );
 
     // 状态变动落盘
@@ -191,25 +204,26 @@ pub(crate) fn language_selector(
     name: &str,
     lang: &mut String,
     auto: bool,
+    palette: &ThemePalette,
 ) -> egui::Response {
     let width = if auto { 64.0 } else { 52.0 };
     let (rect, mut response) =
         ui.allocate_exact_size(egui::vec2(width, HEADER_HEIGHT), egui::Sense::click());
     record_control(ui, name, rect);
     if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, theme::FILL);
+        ui.painter().rect_filled(rect, 6.0, palette.fill);
     }
     let galley = ui.painter().layout_no_wrap(
         lang_display_short(lang).into(),
-        egui::FontId::proportional(theme::FS_BODY),
-        theme::INK,
+        egui::FontId::proportional(palette.fs_body),
+        palette.ink,
     );
     let text_rect = egui::Rect::from_min_max(
         rect.min + egui::vec2(6.0, 0.0),
         rect.max - egui::vec2(20.0, 0.0),
     );
     ui.painter()
-        .galley(text_rect.center() - galley.size() * 0.5, galley, theme::INK);
+        .galley(text_rect.center() - galley.size() * 0.5, galley, palette.ink);
     let arrow = egui::pos2(rect.right() - 11.0, rect.center().y);
     ui.painter().add(egui::Shape::convex_polygon(
         vec![
@@ -217,7 +231,7 @@ pub(crate) fn language_selector(
             arrow + egui::vec2(3.5, -2.0),
             arrow + egui::vec2(0.0, 2.0),
         ],
-        theme::SUB,
+        palette.sub,
         egui::Stroke::NONE,
     ));
     let before = lang.clone();
@@ -279,14 +293,7 @@ pub(crate) fn persist_ui_config(state: &SharedPopupState, config: &AppConfig) {
 }
 
 pub(crate) fn provider_badge(p: &str) -> &'static str {
-    match p {
-        "microsoft" => "微软翻译",
-        "deepseek" => "DeepSeek",
-        "openai" => "OpenAI",
-        "zhipu" => "智谱GLM",
-        "custom" => "本地Ollama",
-        _ => "自定义",
-    }
+    provider_display_name(p)
 }
 
 pub(crate) fn mode_label(mode: SelectionMode) -> &'static str {
@@ -439,6 +446,7 @@ pub(crate) fn icon_button(
     active: bool,
     enabled: bool,
     tooltip: &str,
+    palette: &ThemePalette,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(HEADER_HEIGHT, HEADER_HEIGHT),
@@ -458,24 +466,24 @@ pub(crate) fn icon_button(
     );
     if ui.is_rect_visible(rect) {
         if enabled && active {
-            ui.painter().rect_filled(rect, 6.0, theme::ACTIVE_FILL);
+            ui.painter().rect_filled(rect, 6.0, palette.active_fill);
             ui.painter().rect_stroke(
                 rect,
                 6.0,
-                egui::Stroke::new(1.0, theme::ACTIVE),
+                egui::Stroke::new(1.0, palette.active),
                 egui::StrokeKind::Inside,
             );
         } else if enabled && resp.hovered() {
-            ui.painter().rect_filled(rect, 6.0, theme::FILL);
+            ui.painter().rect_filled(rect, 6.0, palette.fill);
         }
         let color = if !enabled {
-            theme::FAINT
+            palette.faint
         } else if active {
-            theme::ACTIVE
+            palette.active
         } else if resp.hovered() {
-            theme::INK
+            palette.ink
         } else {
-            theme::SUB
+            palette.sub
         };
         paint_icon(
             ui.painter(),
@@ -488,22 +496,26 @@ pub(crate) fn icon_button(
     resp.on_hover_text(tooltip)
 }
 
-pub(crate) fn footer_star_button(ui: &mut egui::Ui, is_favorite: bool) -> egui::Response {
+pub(crate) fn footer_star_button(
+    ui: &mut egui::Ui,
+    is_favorite: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(FOOTER_HEIGHT, FOOTER_HEIGHT), egui::Sense::click());
     record_control(ui, "favorite", rect);
     if ui.is_rect_visible(rect) {
         if is_favorite {
-            ui.painter().rect_filled(rect, 5.0, theme::ACTIVE_FILL);
+            ui.painter().rect_filled(rect, 5.0, palette.active_fill);
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 5.0, theme::FILL);
+            ui.painter().rect_filled(rect, 5.0, palette.fill);
         }
         let color = if is_favorite {
-            theme::ACTIVE
+            palette.active
         } else if resp.hovered() {
-            theme::INK
+            palette.ink
         } else {
-            theme::SUB
+            palette.sub
         };
         paint_icon(
             ui.painter(),
@@ -516,11 +528,16 @@ pub(crate) fn footer_star_button(ui: &mut egui::Ui, is_favorite: bool) -> egui::
     resp.on_hover_text(if is_favorite { "取消收藏" } else { "收藏此翻译" })
 }
 
-pub(crate) fn text_button(ui: &mut egui::Ui, label: &str, strong: bool) -> egui::Response {
-    let color = if strong { theme::INK } else { theme::SUB };
+pub(crate) fn text_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    strong: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let color = if strong { palette.ink } else { palette.sub };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
-        egui::FontId::proportional(theme::FS_ACTION),
+        egui::FontId::proportional(palette.fs_action),
         color,
     );
     let size = egui::vec2(galley.size().x + 12.0, FOOTER_HEIGHT);
@@ -528,7 +545,7 @@ pub(crate) fn text_button(ui: &mut egui::Ui, label: &str, strong: bool) -> egui:
     record_control(ui, label, rect);
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
-            ui.painter().rect_filled(rect, 5.0, theme::FILL);
+            ui.painter().rect_filled(rect, 5.0, palette.fill);
         }
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, color);
@@ -536,15 +553,15 @@ pub(crate) fn text_button(ui: &mut egui::Ui, label: &str, strong: bool) -> egui:
     resp
 }
 
-pub(crate) fn setting_label(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn setting_label(ui: &mut egui::Ui, text: &str, palette: &ThemePalette) {
     ui.allocate_ui_with_layout(
         egui::vec2(66.0, 20.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.label(
                 egui::RichText::new(text)
-                    .size(theme::FS_ACTION)
-                    .color(theme::SUB),
+                    .size(palette.fs_action)
+                    .color(palette.sub),
             );
         },
     );
