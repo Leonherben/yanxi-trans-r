@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod config;
+pub mod export;
 pub mod gui;
 pub mod models;
 pub mod phonetic;

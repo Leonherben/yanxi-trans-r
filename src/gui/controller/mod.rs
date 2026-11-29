@@ -426,6 +426,87 @@ pub(crate) async fn handle_worker_events(
                         let fav_update = (!keep_favorites).then_some((None, false));
                         reload_history_entries(&cache, &state, fav_update);
                     }
+                    GuiCommand::ExportFavorites { format } => {
+                        let favorites = cache.list_history(true, "", 1000);
+                        let state_task = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let feedback = tokio::task::spawn_blocking(move || {
+                                let count = favorites.len();
+                                let dir = crate::export::default_export_dir();
+                                match crate::export::export_favorites_to_dir(&favorites, format, &dir) {
+                                    Ok(path) => {
+                                        let filename = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("favorites");
+                                        crate::gui::state::ExportFeedback {
+                                            ok: true,
+                                            message: format!("已导出 {count} 条至 {filename}"),
+                                            path: Some(path.display().to_string()),
+                                        }
+                                    }
+                                    Err(err) => crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: err,
+                                        path: None,
+                                    },
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| crate::gui::state::ExportFeedback {
+                                ok: false,
+                                message: format!("导出失败: {e}"),
+                                path: None,
+                            });
+                            if let Ok(mut lock) = state_task.lock() {
+                                lock.export_feedback = Some(feedback);
+                                lock.request_repaint();
+                            }
+                        });
+                    }
+                    GuiCommand::CopyFavoritesMarkdown => {
+                        let favorites = cache.list_history(true, "", 1000);
+                        let state_task = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let feedback = tokio::task::spawn_blocking(move || {
+                                if favorites.is_empty() {
+                                    return crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: "暂无可复制的收藏记录".into(),
+                                        path: None,
+                                    };
+                                }
+                                let md = crate::export::format_favorites_markdown(&favorites);
+                                match arboard::Clipboard::new()
+                                    .and_then(|mut cb| cb.set_text(md))
+                                {
+                                    Ok(()) => crate::gui::state::ExportFeedback {
+                                        ok: true,
+                                        message: format!(
+                                            "已复制 {} 条收藏的 Markdown",
+                                            favorites.len()
+                                        ),
+                                        path: None,
+                                    },
+                                    Err(err) => crate::gui::state::ExportFeedback {
+                                        ok: false,
+                                        message: format!("写入剪贴板失败: {err}"),
+                                        path: None,
+                                    },
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| crate::gui::state::ExportFeedback {
+                                ok: false,
+                                message: format!("复制失败: {e}"),
+                                path: None,
+                            });
+                            if let Ok(mut lock) = state_task.lock() {
+                                lock.export_feedback = Some(feedback);
+                                lock.request_repaint();
+                            }
+                        });
+                    }
                 }
             }
         }

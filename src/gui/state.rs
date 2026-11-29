@@ -1,5 +1,6 @@
 use crate::cache::HistoryEntry;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
+use crate::export::ExportFormat;
 use crate::models::{PromptPreset, TranslationResult};
 use crate::tts::{Accent, TtsVoice};
 use std::time::{Duration, Instant};
@@ -66,6 +67,17 @@ pub enum GuiCommand {
     ClearHistory {
         keep_favorites: bool,
     },
+    ExportFavorites {
+        format: ExportFormat,
+    },
+    CopyFavoritesMarkdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFeedback {
+    pub ok: bool,
+    pub message: String,
+    pub path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -115,6 +127,7 @@ pub struct SharedPopupState {
     pub history_only_favorites: bool,
     pub history_query: String,
     pub confirm_clear_history: bool,
+    pub export_feedback: Option<ExportFeedback>,
 
     // 交互与显示
     pub splitter_ratio: f32,
@@ -206,6 +219,7 @@ impl SharedPopupState {
             history_only_favorites: false,
             history_query: String::new(),
             confirm_clear_history: false,
+            export_feedback: None,
             splitter_ratio: config.ui.splitter_ratio.clamp(0.2, 0.8),
             only_translation: false,
             copy_feedback_time: None,
