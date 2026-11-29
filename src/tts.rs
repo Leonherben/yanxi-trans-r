@@ -29,7 +29,9 @@ fn url_encode(input: &str) -> String {
     encoded
 }
 
-/// 播放指定文本的真人发音 (零磁盘缓存，内存直接管道流式喂入播放器)
+/// 播放指定文本的真人发音。
+/// Linux 下优先经 gst-launch-1.0 的 stdin 内存管道流式播放，其余播放器（pw-play / paplay / mpv）
+/// 使用 `/dev/shm` 临时文件播完即删；Windows 端使用 `%TEMP%` 临时文件经 `mciSendStringW` 播放并在结束后删除。
 pub async fn play_pronunciation(text: &str, accent: Accent) {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() {

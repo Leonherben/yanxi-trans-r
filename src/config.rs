@@ -242,8 +242,10 @@ impl AppConfig {
                         let default_cfg = Self::default();
                         let mut modified = false;
                         for (k, v) in default_cfg.providers {
-                            if !config.providers.contains_key(&k) {
-                                config.providers.insert(k, v);
+                            if let std::collections::hash_map::Entry::Vacant(entry) =
+                                config.providers.entry(k)
+                            {
+                                entry.insert(v);
                                 modified = true;
                             }
                         }

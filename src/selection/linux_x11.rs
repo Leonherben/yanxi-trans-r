@@ -536,9 +536,8 @@ impl SelectionListener for LinuxX11SelectionListener {
                 let _ = conn.flush();
                 is_running.store(false, Ordering::SeqCst);
             })
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.is_running.store(false, Ordering::SeqCst);
-                e
             })?;
 
         Ok(())
