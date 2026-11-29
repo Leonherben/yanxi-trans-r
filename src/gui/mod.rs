@@ -15,6 +15,8 @@ use controller::{apply_hotkey_selection, handle_worker_events};
 use platform::{ScreenMetrics, WindowMoveRequest};
 pub use platform::{default_window_size, default_window_size_for_dpi};
 use popup::PopupApp;
+#[cfg(windows)]
+use state::ActiveView;
 use state::{GuiCommand, SharedPopupState};
 
 pub fn load_app_icon() -> Option<Arc<eframe::egui::IconData>> {
@@ -286,7 +288,7 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             move || {
                 let snapshot = if let Ok(mut lock) = state_settings.lock() {
                     lock.mark_shown(std::time::Instant::now());
-                    lock.show_settings = true;
+                    lock.active_view = ActiveView::Settings;
                     let active_p = lock.active_provider.clone();
                     lock.load_provider_settings(&config_tray, &active_p);
                     lock.pending_win32_show = Some(true);

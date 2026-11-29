@@ -1,8 +1,17 @@
+use crate::cache::HistoryEntry;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode};
 use crate::models::TranslationResult;
 use crate::tts::Accent;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveView {
+    #[default]
+    Translator,
+    History,
+    Settings,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranslationStatus {
@@ -34,6 +43,19 @@ pub enum GuiCommand {
         accent: Accent,
     },
     SaveConfig(AppConfig),
+    LoadHistory {
+        only_favorites: bool,
+        query: String,
+    },
+    ToggleFavorite {
+        hash_key: String,
+    },
+    DeleteHistoryEntry {
+        hash_key: String,
+    },
+    ClearHistory {
+        keep_favorites: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -56,8 +78,8 @@ pub struct SharedPopupState {
     pub target_lang: String,
     pub available_providers: Vec<String>,
 
-    // 设置面板状态
-    pub show_settings: bool,
+    // 视图切换与设置面板状态
+    pub active_view: ActiveView,
     pub settings_provider: String,
     pub settings_api_key: String,
     pub settings_base_url: String,
@@ -66,6 +88,14 @@ pub struct SharedPopupState {
     pub test_feedback: Option<(bool, String)>,
     /// Set by the hotkey registration callback, independently of config saving.
     pub hotkey_feedback: Option<(bool, String)>,
+
+    // 历史与收藏状态
+    pub current_hash_key: Option<String>,
+    pub current_is_favorite: bool,
+    pub history_entries: Vec<HistoryEntry>,
+    pub history_only_favorites: bool,
+    pub history_query: String,
+    pub confirm_clear_history: bool,
 
     // 交互与显示
     pub splitter_ratio: f32,
@@ -135,7 +165,7 @@ impl SharedPopupState {
             source_lang: config.source_lang.clone(),
             target_lang: config.target_lang.clone(),
             available_providers: available,
-            show_settings: false,
+            active_view: ActiveView::Translator,
             settings_provider: active_p,
             settings_api_key: p_cfg.api_key,
             settings_base_url: p_cfg.base_url,
@@ -143,6 +173,12 @@ impl SharedPopupState {
             settings_hotkey: config.selection.hotkey.clone(),
             test_feedback: None,
             hotkey_feedback: None,
+            current_hash_key: None,
+            current_is_favorite: false,
+            history_entries: Vec::new(),
+            history_only_favorites: false,
+            history_query: String::new(),
+            confirm_clear_history: false,
             splitter_ratio: config.ui.splitter_ratio.clamp(0.2, 0.8),
             only_translation: false,
             copy_feedback_time: None,
@@ -176,6 +212,8 @@ impl SharedPopupState {
             }
         };
 
+        self.current_hash_key = None;
+        self.current_is_favorite = false;
         self.status = TranslationStatus::Loading {
             original_text: trimmed.to_string(),
         };
@@ -258,7 +296,8 @@ impl SharedPopupState {
 
     pub fn hide_explicit(&mut self) {
         self.is_visible = false;
-        self.show_settings = false;
+        self.active_view = ActiveView::Translator;
+        self.confirm_clear_history = false;
         self.last_outside_dismiss_at = None;
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
         self.request_repaint();
@@ -266,7 +305,8 @@ impl SharedPopupState {
 
     pub fn dismiss_from_outside(&mut self, now: Instant) {
         self.is_visible = false;
-        self.show_settings = false;
+        self.active_view = ActiveView::Translator;
+        self.confirm_clear_history = false;
         self.last_outside_dismiss_at = Some(now);
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
         self.request_repaint();
@@ -278,7 +318,11 @@ impl SharedPopupState {
         window_rect: Option<((f32, f32), (f32, f32))>,
         now: Instant,
     ) -> bool {
-        if !self.is_visible || self.is_pinned || self.show_settings || self.is_popup_open_in_ui {
+        if !self.is_visible
+            || self.is_pinned
+            || self.active_view != ActiveView::Translator
+            || self.is_popup_open_in_ui
+        {
             return false;
         }
         if self
@@ -331,13 +375,44 @@ impl SharedPopupState {
         if self.outside_dismiss_seq != seq
             || !self.is_visible
             || self.is_pinned
-            || self.show_settings
+            || self.active_view != ActiveView::Translator
             || self.is_popup_open_in_ui
         {
             return false;
         }
         self.dismiss_from_outside(now);
         true
+    }
+
+    pub fn request_history_load(&self) {
+        if let Some(ref tx) = self.tx_command {
+            let _ = tx.send(GuiCommand::LoadHistory {
+                only_favorites: self.history_only_favorites,
+                query: self.history_query.clone(),
+            });
+        }
+    }
+
+    pub fn restore_history_entry(&mut self, entry: &HistoryEntry) {
+        self.edit_text = entry.original_text.clone();
+        self.source_lang = entry.source_lang.clone();
+        self.target_lang = entry.target_lang.clone();
+        self.status = TranslationStatus::Success(TranslationResult {
+            original_text: entry.original_text.clone(),
+            translated_text: entry.translated_text.clone(),
+            source_lang: entry.source_lang.clone(),
+            target_lang: entry.target_lang.clone(),
+            provider: entry.provider.clone(),
+            latency_ms: 0.0,
+            from_cache: true,
+            phonetic: None,
+            detected_lang: None,
+        });
+        self.current_hash_key = Some(entry.hash_key.clone());
+        self.current_is_favorite = entry.is_favorite;
+        self.active_view = ActiveView::Translator;
+        self.confirm_clear_history = false;
+        self.request_repaint();
     }
 
     pub fn clamp_window_to_bounds(
@@ -622,9 +697,9 @@ mod tests {
         assert!(state.is_visible);
 
         // Settings view exempts outside clicks.
-        state.show_settings = true;
+        state.active_view = ActiveView::Settings;
         assert!(!state.handle_outside_click((20, 20), None, now + Duration::from_millis(300)));
-        state.show_settings = false;
+        state.active_view = ActiveView::Translator;
 
         // Open UI popup (e.g., language dropdown) exempts outside clicks.
         state.is_popup_open_in_ui = true;

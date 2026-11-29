@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::cache::SQLiteCache;
 use crate::config::{AppConfig, SelectionMode};
 use crate::gui::platform;
-use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
+use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
 use crate::selection::SelectionEvent;
 use crate::translator::create_translator;
@@ -21,18 +21,24 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Op
     let now = std::time::Instant::now();
     match selection {
         Some(text) => match crate::selection::validate_selection_text(text) {
-            Ok(clean) if state.is_visible && clean == state.edit_text && !state.show_settings => {
+            Ok(clean)
+                if state.is_visible
+                    && clean == state.edit_text
+                    && state.active_view == ActiveView::Translator =>
+            {
                 state.hide_explicit();
             }
             Ok(clean) => {
                 state.mark_shown(now);
-                state.show_settings = false;
+                state.active_view = ActiveView::Translator;
                 state.edit_text = clean.clone();
                 state.trigger_translate(&clean);
             }
             Err(message) => {
                 state.mark_shown(now);
-                state.show_settings = false;
+                state.active_view = ActiveView::Translator;
+                state.current_hash_key = None;
+                state.current_is_favorite = false;
                 state.status = TranslationStatus::Error {
                     original_text: String::new(),
                     message,
@@ -148,6 +154,8 @@ pub(crate) async fn handle_worker_events(
                             lock.pending_win32_show = Some(false);
                             lock.mark_shown(std::time::Instant::now());
                             lock.edit_text = text.clone();
+                            lock.current_hash_key = None;
+                            lock.current_is_favorite = false;
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
@@ -219,7 +227,9 @@ pub(crate) async fn handle_worker_events(
                     SelectionEvent::OutsideClick { pos } => {
                         let (should_check, mode, x11_win, win32_hwnd) = match state.lock() {
                             Ok(lock) => (
-                                lock.is_visible && !lock.is_pinned && !lock.show_settings,
+                                lock.is_visible
+                                    && !lock.is_pinned
+                                    && lock.active_view == ActiveView::Translator,
                                 lock.selection_mode,
                                 lock.x11_window,
                                 lock.win32_hwnd,
@@ -321,6 +331,30 @@ pub(crate) async fn handle_worker_events(
                         config = new_cfg;
                         println!("[Yanxi] 💾 配置已成功保存至磁盘");
                     }
+                    GuiCommand::LoadHistory {
+                        only_favorites,
+                        query,
+                    } => {
+                        let entries = cache.list_history(only_favorites, &query, 100);
+                        if let Ok(mut lock) = state.lock() {
+                            lock.history_entries = entries;
+                            lock.request_repaint();
+                        }
+                    }
+                    GuiCommand::ToggleFavorite { hash_key } => {
+                        if let Ok(new_fav) = cache.toggle_favorite(&hash_key) {
+                            reload_history_entries(&cache, &state, Some((Some(&hash_key), new_fav)));
+                        }
+                    }
+                    GuiCommand::DeleteHistoryEntry { hash_key } => {
+                        let _ = cache.delete_entry(&hash_key);
+                        reload_history_entries(&cache, &state, Some((Some(&hash_key), false)));
+                    }
+                    GuiCommand::ClearHistory { keep_favorites } => {
+                        let _ = cache.clear_history(keep_favorites);
+                        let fav_update = (!keep_favorites).then_some((None, false));
+                        reload_history_entries(&cache, &state, fav_update);
+                    }
                 }
             }
         }
@@ -357,7 +391,14 @@ pub(crate) async fn perform_translation(
     // 1. 本地缓存秒开
     if let Some(cached) = cache.get(&req, &provider_name) {
         println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        publish_status(&state, request_id, TranslationStatus::Success(cached));
+        let hash_key = SQLiteCache::compute_hash(
+            &cached.original_text,
+            &cached.source_lang,
+            &cached.target_lang,
+            &cached.provider,
+        );
+        let is_fav = cache.is_favorite(&hash_key);
+        publish_success(&state, request_id, cached, hash_key, is_fav);
         return;
     }
 
@@ -392,7 +433,14 @@ pub(crate) async fn perform_translation(
                 res.latency_ms, res.translated_text
             );
             cache.put(&res);
-            publish_status(&state, request_id, TranslationStatus::Success(res));
+            let hash_key = SQLiteCache::compute_hash(
+                &res.original_text,
+                &res.source_lang,
+                &res.target_lang,
+                &res.provider,
+            );
+            let is_fav = cache.is_favorite(&hash_key);
+            publish_success(&state, request_id, res, hash_key, is_fav);
         }
         Ok(res) => {
             eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
@@ -419,6 +467,23 @@ pub(crate) async fn perform_translation(
     }
 }
 
+fn publish_success(
+    state: &Arc<Mutex<SharedPopupState>>,
+    request_id: u64,
+    res: crate::models::TranslationResult,
+    hash_key: String,
+    is_favorite: bool,
+) {
+    if let Ok(mut lock) = state.lock() {
+        if lock.request_seq == request_id {
+            lock.current_hash_key = Some(hash_key);
+            lock.current_is_favorite = is_favorite;
+            lock.status = TranslationStatus::Success(res);
+            lock.request_repaint();
+        }
+    }
+}
+
 fn publish_status(
     state: &Arc<Mutex<SharedPopupState>>,
     request_id: u64,
@@ -428,9 +493,35 @@ fn publish_status(
     // the state after a newer request has become active.
     if let Ok(mut lock) = state.lock() {
         if lock.request_seq == request_id {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
             lock.status = status;
             lock.request_repaint();
         }
+    }
+}
+
+fn reload_history_entries(
+    cache: &SQLiteCache,
+    state: &Arc<Mutex<SharedPopupState>>,
+    fav_update: Option<(Option<&str>, bool)>,
+) {
+    let filter = state
+        .lock()
+        .ok()
+        .map(|lock| (lock.history_only_favorites, lock.history_query.clone()));
+    let Some((only_favorites, query)) = filter else {
+        return;
+    };
+    let entries = cache.list_history(only_favorites, &query, 100);
+    if let Ok(mut lock) = state.lock() {
+        lock.history_entries = entries;
+        if let Some((target_hk, new_fav)) = fav_update {
+            if target_hk.is_none() || lock.current_hash_key.as_deref() == target_hk {
+                lock.current_is_favorite = new_fav;
+            }
+        }
+        lock.request_repaint();
     }
 }
 

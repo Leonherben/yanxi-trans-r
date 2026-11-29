@@ -1,7 +1,7 @@
 use eframe::egui;
 
 use crate::config::{AppConfig, ProviderConfig, SelectionMode};
-use crate::gui::state::{GuiCommand, SharedPopupState};
+use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 use crate::gui::views::{
     mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button, theme,
 };
@@ -85,7 +85,7 @@ pub(crate) fn render_settings_view(
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if text_button(ui, "返回", false).clicked() {
-                                lock.show_settings = false;
+                                lock.active_view = ActiveView::Translator;
                             }
                         });
                     });
@@ -315,13 +315,13 @@ pub(crate) fn render_settings_view(
 mod tests {
     use eframe::egui;
 
-    use crate::gui::state::TranslationStatus;
+    use crate::gui::state::{ActiveView, TranslationStatus};
     use crate::gui::views::test_support::{render, texts};
 
     #[test]
     fn settings_with_long_feedback_scrolls_inside_compact_window() {
         let size = egui::vec2(380.0, 220.0);
-        let (output, used) = render(size, TranslationStatus::Idle, true, 0.33, false);
+        let (output, used) = render(size, TranslationStatus::Idle, ActiveView::Settings, 0.33, false);
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
         assert!(bounds.contains_rect(used), "{used:?}");
         for label in ["设置", "返回", "微软翻译"] {

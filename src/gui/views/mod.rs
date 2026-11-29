@@ -1,10 +1,11 @@
+pub(crate) mod history;
 pub(crate) mod settings;
 pub(crate) mod translator;
 
 use eframe::egui;
 
 use crate::config::{AppConfig, SelectionMode};
-use crate::gui::state::{GuiCommand, SharedPopupState};
+use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 
 pub(crate) const HEADER_HEIGHT: f32 = 28.0;
 pub(crate) const FOOTER_HEIGHT: f32 = 24.0;
@@ -41,9 +42,11 @@ pub(crate) mod theme {
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
     Pin,
+    History,
     Sliders,
     Close,
     Swap,
+    Star,
 }
 
 pub(crate) fn render_header_bar(
@@ -54,7 +57,8 @@ pub(crate) fn render_header_bar(
 ) -> HeaderEvents {
     let mut events = HeaderEvents::default();
     let is_pinned = lock.is_pinned;
-    let show_settings = lock.show_settings;
+    let show_settings = lock.active_view == ActiveView::Settings;
+    let show_history = lock.active_view == ActiveView::History;
     let mut source_lang = lock.source_lang.clone();
     let mut target_lang = lock.target_lang.clone();
 
@@ -101,10 +105,28 @@ pub(crate) fn render_header_bar(
                         )
                         .clicked()
                         {
-                            lock.show_settings = !lock.show_settings;
-                            if lock.show_settings {
+                            lock.active_view = if show_settings {
+                                ActiveView::Translator
+                            } else {
+                                ActiveView::Settings
+                            };
+                            lock.confirm_clear_history = false;
+                            if lock.active_view == ActiveView::Settings {
                                 let active_p = lock.active_provider.clone();
                                 lock.load_provider_settings(config, &active_p);
+                            }
+                        }
+                        if icon_button(ui, Icon::History, show_history, true, "翻译历史与收藏")
+                            .clicked()
+                        {
+                            lock.active_view = if show_history {
+                                ActiveView::Translator
+                            } else {
+                                ActiveView::History
+                            };
+                            lock.confirm_clear_history = false;
+                            if lock.active_view == ActiveView::History {
+                                lock.request_history_load();
                             }
                         }
                         let pin_tip = if is_pinned {
@@ -301,7 +323,7 @@ fn lang_display_short(lang: &str) -> &'static str {
     }
 }
 
-fn paint_icon(
+pub(crate) fn paint_icon(
     painter: &egui::Painter,
     rect: egui::Rect,
     icon: Icon,
@@ -323,6 +345,11 @@ fn paint_icon(
             painter.line_segment([p(14.0, 10.5), p(3.0, 10.5)], stroke);
             painter.line_segment([p(5.2, 8.3), p(3.0, 10.5)], stroke);
             painter.line_segment([p(5.2, 12.7), p(3.0, 10.5)], stroke);
+        }
+        Icon::History => {
+            painter.circle_stroke(p(8.0, 8.0), 5.3 * k, stroke);
+            painter.line_segment([p(8.0, 4.8), p(8.0, 8.2)], stroke);
+            painter.line_segment([p(8.0, 8.2), p(10.5, 9.7)], stroke);
         }
         Icon::Sliders => {
             painter.line_segment([p(2.0, 5.5), p(14.0, 5.5)], stroke);
@@ -366,6 +393,43 @@ fn paint_icon(
             }
             painter.line_segment([pin(8.0, 9.0), pin(8.0, 14.0)], stroke);
         }
+        Icon::Star => {
+            let outer_r = 5.6;
+            let inner_r = 2.4;
+            let mut outer = Vec::with_capacity(5);
+            let mut inner = Vec::with_capacity(5);
+            for i in 0..5 {
+                let a_out = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 5.0;
+                let a_in = a_out + std::f32::consts::PI / 5.0;
+                outer.push(p(8.0 + outer_r * a_out.cos(), 8.3 + outer_r * a_out.sin()));
+                inner.push(p(8.0 + inner_r * a_in.cos(), 8.3 + inner_r * a_in.sin()));
+            }
+            if active {
+                painter.add(egui::Shape::convex_polygon(
+                    inner.clone(),
+                    color,
+                    egui::Stroke::NONE,
+                ));
+                for i in 0..5 {
+                    let prev_in = inner[(i + 4) % 5];
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![prev_in, outer[i], inner[i]],
+                        color,
+                        egui::Stroke::NONE,
+                    ));
+                }
+            } else {
+                let mut ring = Vec::with_capacity(10);
+                for i in 0..5 {
+                    ring.push(outer[i]);
+                    ring.push(inner[i]);
+                }
+                painter.add(egui::Shape::closed_line(
+                    ring,
+                    egui::Stroke::new(1.4, color),
+                ));
+            }
+        }
     }
 }
 
@@ -385,8 +449,10 @@ pub(crate) fn icon_button(
         match icon {
             Icon::Swap => "swap",
             Icon::Pin => "pin",
+            Icon::History => "history",
             Icon::Sliders => "settings",
             Icon::Close => "close",
+            Icon::Star => "favorite",
         },
         rect,
     );
@@ -420,6 +486,34 @@ pub(crate) fn icon_button(
         );
     }
     resp.on_hover_text(tooltip)
+}
+
+pub(crate) fn footer_star_button(ui: &mut egui::Ui, is_favorite: bool) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(FOOTER_HEIGHT, FOOTER_HEIGHT), egui::Sense::click());
+    record_control(ui, "favorite", rect);
+    if ui.is_rect_visible(rect) {
+        if is_favorite {
+            ui.painter().rect_filled(rect, 5.0, theme::ACTIVE_FILL);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 5.0, theme::FILL);
+        }
+        let color = if is_favorite {
+            theme::ACTIVE
+        } else if resp.hovered() {
+            theme::INK
+        } else {
+            theme::SUB
+        };
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+            Icon::Star,
+            color,
+            is_favorite,
+        );
+    }
+    resp.on_hover_text(if is_favorite { "取消收藏" } else { "收藏此翻译" })
 }
 
 pub(crate) fn text_button(ui: &mut egui::Ui, label: &str, strong: bool) -> egui::Response {
@@ -469,12 +563,12 @@ pub(crate) mod test_support {
 
     use crate::config::AppConfig;
     use crate::gui::popup::PopupApp;
-    use crate::gui::state::{SharedPopupState, TranslationStatus};
+    use crate::gui::state::{ActiveView, SharedPopupState, TranslationStatus};
 
     pub(crate) fn render(
         size: egui::Vec2,
         status: TranslationStatus,
-        settings: bool,
+        active_view: ActiveView,
         ratio: f32,
         collapsed: bool,
     ) -> (egui::FullOutput, egui::Rect) {
@@ -482,7 +576,7 @@ pub(crate) mod test_support {
         config.ui.splitter_ratio = ratio;
         let mut state = SharedPopupState::new(&config);
         state.is_visible = true;
-        state.show_settings = settings;
+        state.active_view = active_view;
         state.only_translation = collapsed;
         state.edit_text = "Long source text with words that wrap and scroll.\n".repeat(100);
         state.settings_base_url = "https://example.com/".repeat(50);
