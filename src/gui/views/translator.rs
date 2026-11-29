@@ -1,0 +1,664 @@
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::config::AppConfig;
+use crate::gui::state::{SharedPopupState, TranslationStatus};
+use crate::gui::views::{footer_row, pane_footer_rect, record_control, text_button, theme};
+use crate::tts::{Accent, has_english_text};
+
+pub(crate) fn render_translator_view(
+    ui: &mut egui::Ui,
+    lock: &mut SharedPopupState,
+    config: &mut AppConfig,
+    is_resizing_splitter: &mut bool,
+) -> bool {
+    let mut trigger_retranslate = false;
+    let status = lock.status.clone();
+    let is_copied = lock
+        .copy_feedback_time
+        .map(|t| t.elapsed() < Duration::from_millis(1500))
+        .unwrap_or(false);
+
+    // Reserve bounded pane rectangles; long text scrolls inside them.
+    let (content, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+    let splitter_h = 8.0;
+    let cards_h = (content.height() - splitter_h).max(0.0);
+    let ratio = lock.splitter_ratio.clamp(0.2, 0.8);
+    let source_h = if lock.only_translation {
+        28.0
+    } else {
+        (cards_h * ratio).clamp(56.0, (cards_h - 56.0).max(56.0))
+    };
+    let source_rect =
+        egui::Rect::from_min_size(content.min, egui::vec2(content.width(), source_h));
+    let splitter_rect = egui::Rect::from_min_size(
+        egui::pos2(content.left(), source_rect.bottom()),
+        egui::vec2(content.width(), splitter_h),
+    );
+    let translation_rect = egui::Rect::from_min_max(
+        egui::pos2(content.left(), splitter_rect.bottom()),
+        content.max,
+    );
+
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(source_rect.shrink2(egui::vec2(12.0, 2.0))),
+        |ui| {
+            let footer_rect = pane_footer_rect(ui.max_rect());
+            if !lock.only_translation {
+                let edit_h = (footer_rect.top() - ui.max_rect().top() - 4.0).max(0.0);
+                let response = egui::ScrollArea::vertical()
+                    .id_salt("source_content_scroll")
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .max_height(edit_h)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut lock.edit_text)
+                                .hint_text("输入或划选文本，按回车翻译")
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(1)
+                                .font(egui::FontId::proportional(13.0))
+                                .text_color(theme::INK)
+                                .frame(egui::Frame::NONE),
+                        )
+                    })
+                    .inner;
+                if response.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                {
+                    trigger_retranslate = true;
+                }
+            }
+            footer_row(ui, footer_rect, "source_footer", |ui| {
+                if text_button(
+                    ui,
+                    if lock.only_translation {
+                        "展开原文"
+                    } else {
+                        "收起原文"
+                    },
+                    false,
+                )
+                .clicked()
+                {
+                    lock.only_translation = !lock.only_translation;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if text_button(ui, "翻译", true).clicked() {
+                        trigger_retranslate = true;
+                    }
+                    if text_button(ui, "复制", false)
+                        .on_hover_text("复制原文")
+                        .clicked()
+                    {
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(&lock.edit_text);
+                        }
+                    }
+                    if !lock.only_translation {
+                        if text_button(ui, "清空", false).clicked() {
+                            lock.edit_text.clear();
+                            lock.status = TranslationStatus::Idle;
+                        }
+                        if has_english_text(&lock.edit_text) {
+                            if text_button(ui, "US", false).on_hover_text("美音").clicked() {
+                                lock.play_tts(&lock.edit_text, Accent::Us);
+                            }
+                            if text_button(ui, "UK", false).on_hover_text("英音").clicked() {
+                                lock.play_tts(&lock.edit_text, Accent::Uk);
+                            }
+                        }
+                    }
+                });
+            });
+        },
+    );
+
+    let splitter_resp = ui.interact(
+        splitter_rect,
+        ui.id().with("pane_splitter"),
+        egui::Sense::drag(),
+    );
+    if splitter_resp.hovered() || *is_resizing_splitter {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if splitter_resp.drag_started() {
+        *is_resizing_splitter = true;
+    }
+    if *is_resizing_splitter {
+        if ui.input(|i| i.pointer.any_down()) {
+            lock.only_translation = false;
+            lock.splitter_ratio =
+                (lock.splitter_ratio + ui.input(|i| i.pointer.delta().y) / cards_h.max(1.0))
+                    .clamp(0.2, 0.8);
+            config.ui.splitter_ratio = lock.splitter_ratio;
+        } else {
+            *is_resizing_splitter = false;
+            let _ = config.save();
+        }
+    }
+    if splitter_resp.double_clicked() {
+        lock.splitter_ratio = crate::config::UIConfig::default().splitter_ratio;
+        config.ui.splitter_ratio = lock.splitter_ratio;
+        let _ = config.save();
+    }
+    ui.painter().hline(
+        (content.left() + 12.0)..=(content.right() - 12.0),
+        splitter_rect.center().y,
+        egui::Stroke::new(1.0, theme::LINE),
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(splitter_rect.center(), egui::vec2(30.0, 3.0)),
+        2.0,
+        theme::LINE_STRONG,
+    );
+
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(translation_rect.shrink2(egui::vec2(12.0, 2.0))),
+        |ui| {
+            let footer_rect = pane_footer_rect(ui.max_rect());
+            let scroll_h = (footer_rect.top() - ui.max_rect().top() - 4.0).max(0.0);
+            egui::ScrollArea::vertical()
+                .id_salt("translation_content_scroll")
+                // The default minimum scroll height exceeds a compact pane's
+                // text budget; honor the explicit footer reservation instead.
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
+                .show(ui, |ui| match &status {
+                    TranslationStatus::Idle => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("划选文本，或输入后回车翻译")
+                                    .color(theme::FAINT),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    TranslationStatus::Loading { .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(theme::SUB, "正在翻译…");
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    }
+                    TranslationStatus::Success(result) => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&result.translated_text)
+                                    .size(theme::FS_TRANS)
+                                    .color(theme::INK),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(phonetic) = &result.phonetic {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(phonetic)
+                                        .size(theme::FS_ACTION)
+                                        .color(theme::SUB),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                    TranslationStatus::Error { message, .. } => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("翻译异常：{message}"))
+                                    .color(theme::ERR),
+                            )
+                            .wrap(),
+                        );
+                        if text_button(ui, "重试", true).clicked() {
+                            trigger_retranslate = true;
+                        }
+                    }
+                });
+            footer_row(ui, footer_rect, "translation_footer", |ui| {
+                let label = match &status {
+                    TranslationStatus::Success(result) if result.from_cache => "缓存".into(),
+                    TranslationStatus::Success(result) => format!("{:.0} ms", result.latency_ms),
+                    TranslationStatus::Loading { .. } => "翻译中".into(),
+                    TranslationStatus::Error { .. } => "失败".into(),
+                    TranslationStatus::Idle => "就绪".into(),
+                };
+                let label = ui.label(
+                    egui::RichText::new(label)
+                        .size(theme::FS_ACTION)
+                        .color(theme::SUB),
+                );
+                record_control(ui, "translation_status", label.rect);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if text_button(ui, if is_copied { "已复制" } else { "复制译文" }, true)
+                        .clicked()
+                    {
+                        let text = match &status {
+                            TranslationStatus::Success(result) => result.translated_text.clone(),
+                            _ => lock.edit_text.clone(),
+                        };
+                        if !text.is_empty() {
+                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                if clipboard.set_text(text).is_ok() {
+                                    lock.copy_feedback_time = Some(std::time::Instant::now());
+                                }
+                            }
+                        }
+                    }
+                    if let TranslationStatus::Success(result) = &status {
+                        if has_english_text(&result.translated_text) {
+                            if text_button(ui, "US", false).on_hover_text("美音").clicked() {
+                                lock.play_tts(&result.translated_text, Accent::Us);
+                            }
+                            if text_button(ui, "UK", false).on_hover_text("英音").clicked() {
+                                lock.play_tts(&result.translated_text, Accent::Uk);
+                            }
+                        }
+                    }
+                });
+            });
+        },
+    );
+
+    trigger_retranslate
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use eframe::egui;
+
+    use crate::config::AppConfig;
+    use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
+    use crate::gui::views::test_support::{
+        click_control, control_rect, interaction_frame, interactive_app, render, texts,
+    };
+    use crate::gui::views::{FOOTER_HEIGHT, HEADER_HEIGHT, theme};
+    use crate::models::TranslationResult;
+
+    #[test]
+    fn pointer_click_swap_in_auto_mode_reverses_result_and_sends_one_translation() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.edit_text = "Hello world".into();
+        state.status = TranslationStatus::Success(TranslationResult {
+            translated_text: "你好，世界".into(),
+            detected_lang: Some("en".into()),
+            ..TranslationResult::error("Hello world", "unused", "microsoft")
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+        click_control(&mut app, &ctx, "swap");
+        {
+            let state = app.state_arc_for_test().lock().unwrap();
+            assert_eq!((&*state.source_lang, &*state.target_lang), ("zh-CN", "en"));
+            assert_eq!(state.edit_text, "你好，世界");
+            assert!(
+                matches!(&state.status, TranslationStatus::Loading { original_text } if original_text == "你好，世界")
+            );
+        }
+        assert_eq!(
+            (
+                &*app.config_for_test().source_lang,
+                &*app.config_for_test().target_lang
+            ),
+            ("zh-CN", "en")
+        );
+        let mut saves = 0;
+        let mut translations = 0;
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                GuiCommand::SaveConfig(config) => {
+                    saves += 1;
+                    assert_eq!(
+                        (config.source_lang.as_str(), config.target_lang.as_str()),
+                        ("zh-CN", "en")
+                    );
+                }
+                GuiCommand::Translate {
+                    text,
+                    source_lang,
+                    target_lang,
+                    ..
+                } => {
+                    translations += 1;
+                    assert_eq!(
+                        (text.as_str(), source_lang.as_str(), target_lang.as_str()),
+                        ("你好，世界", "zh-CN", "en")
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert_eq!((saves, translations), (1, 1));
+    }
+
+    #[test]
+    fn pointer_click_swap_with_empty_auto_input_changes_direction_without_translation() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+        click_control(&mut app, &ctx, "swap");
+        let state = app.state_arc_for_test().lock().unwrap();
+        assert_eq!((&*state.source_lang, &*state.target_lang), ("zh-CN", "en"));
+        assert_eq!(state.status, TranslationStatus::Idle);
+        assert!(matches!(rx.try_recv(), Ok(GuiCommand::SaveConfig(_))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pointer_click_pin_twice_restores_state_and_preserves_geometry_across_hide() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.window_pos = Some((321.0, 187.0));
+        state.window_size = (760.0, 560.0);
+        let (mut app, ctx) = interactive_app(config, state);
+        click_control(&mut app, &ctx, "pin");
+        assert!(app.state_arc_for_test().lock().unwrap().is_pinned);
+        let output = interaction_frame(&mut app, &ctx, vec![]);
+        let pin = control_rect(&ctx, "pin");
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.rect == pin && rect.fill == theme::ACTIVE_FILL)));
+        output.drop_without_applying_deltas();
+        {
+            let state_arc = app.state_arc_for_test();
+            let mut state = state_arc.lock().unwrap();
+            state.should_update_pos = true;
+            state.is_visible = false;
+        }
+        interaction_frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        app.state_arc_for_test().lock().unwrap().is_visible = true;
+        interaction_frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        {
+            let state_arc = app.state_arc_for_test();
+            let state = state_arc.lock().unwrap();
+            assert!(state.is_pinned);
+            assert!(!state.should_update_pos);
+            assert_eq!(state.window_pos, Some((321.0, 187.0)));
+            assert_eq!(state.window_size, (760.0, 560.0));
+        }
+        click_control(&mut app, &ctx, "pin");
+        let state_arc = app.state_arc_for_test();
+        let state = state_arc.lock().unwrap();
+        assert!(!state.is_pinned);
+        assert!(!state.should_update_pos);
+        assert_eq!(state.window_pos, Some((321.0, 187.0)));
+        assert_eq!(state.window_size, (760.0, 560.0));
+    }
+
+    #[test]
+    fn pin_toggles_window_level_saves_config_and_guards_focus_loss() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        state.window_pos = Some((240.0, 180.0));
+        state.window_size = (520.0, 340.0);
+        let (mut app, ctx) = interactive_app(config, state);
+
+        // Pinning emits AlwaysOnTop and saves pinned config + geometry on the click frame.
+        let pin_pos = control_rect(&ctx, "pin").center();
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pin_pos),
+                egui::Event::PointerButton {
+                    pos: pin_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        )
+        .drop_without_applying_deltas();
+        let out = interaction_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pin_pos),
+                egui::Event::PointerButton {
+                    pos: pin_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let commands = &out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(commands.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop
+        )));
+        out.drop_without_applying_deltas();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiCommand::SaveConfig(cfg))
+                if cfg.ui.pinned
+                    && cfg.ui.pinned_pos == Some((240.0, 180.0))
+                    && cfg.ui.pinned_size == Some((520.0, 340.0))
+        ));
+
+        // Simulate past grace period and focus loss while pinned -> stays visible.
+        app.state_arc_for_test().lock().unwrap().last_shown_at =
+            Some(std::time::Instant::now() - Duration::from_millis(500));
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(380.0, 280.0),
+                )),
+                focused: false,
+                ..Default::default()
+            },
+            |ui| app.render_for_test(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(app.state_arc_for_test().lock().unwrap().is_visible);
+
+        // Unpin emits Normal window level, saves pinned=false, and focus loss hides.
+        let pin_pos = control_rect(&ctx, "pin").center();
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pin_pos),
+                egui::Event::PointerButton {
+                    pos: pin_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        )
+        .drop_without_applying_deltas();
+        let out = interaction_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pin_pos),
+                egui::Event::PointerButton {
+                    pos: pin_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let commands = &out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands;
+        assert!(commands.contains(&egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal
+        )));
+        out.drop_without_applying_deltas();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GuiCommand::SaveConfig(cfg)) if !cfg.ui.pinned
+        ));
+
+        app.state_arc_for_test().lock().unwrap().last_shown_at =
+            Some(std::time::Instant::now() - Duration::from_millis(500));
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(380.0, 280.0),
+                )),
+                focused: false,
+                ..Default::default()
+            },
+            |ui| app.render_for_test(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(!app.state_arc_for_test().lock().unwrap().is_visible);
+    }
+
+    #[test]
+    fn header_and_footer_controls_share_vertical_centers() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.edit_text = "Hello world".into();
+        state.status = TranslationStatus::Success(TranslationResult {
+            translated_text: "Translated example".into(),
+            ..TranslationResult::error("Hello world", "unused", "microsoft")
+        });
+        let (mut app, ctx) = interactive_app(config, state);
+        let output = interaction_frame(&mut app, &ctx, vec![]);
+        let header_y = control_rect(&ctx, "source").center().y;
+        for name in [
+            "source", "swap", "target", "pin", "settings", "close", "drag",
+        ] {
+            let rect = control_rect(&ctx, name);
+            assert!(
+                (rect.height() - HEADER_HEIGHT).abs() < 0.1,
+                "{name}: {rect:?}"
+            );
+            assert!((rect.center().y - header_y).abs() < 0.1, "{name}: {rect:?}");
+        }
+        let drag = control_rect(&ctx, "drag");
+        assert!(drag.width() >= 24.0);
+        for name in ["source", "swap", "target", "pin", "settings", "close"] {
+            assert!(
+                !drag.intersects(control_rect(&ctx, name)),
+                "drag overlaps {name}"
+            );
+        }
+        for (row, names) in [
+            ("source_footer", vec!["收起原文", "清空", "复制", "翻译"]),
+            (
+                "translation_footer",
+                vec!["translation_status", "复制译文", "UK", "US"],
+            ),
+        ] {
+            let row_rect = control_rect(&ctx, row);
+            assert!((row_rect.height() - FOOTER_HEIGHT).abs() < 0.1);
+            for name in names {
+                let rect = control_rect(&ctx, name);
+                assert!(
+                    (rect.center().y - row_rect.center().y).abs() < 0.1,
+                    "{row}/{name}: {rect:?}, row={row_rect:?}"
+                );
+            }
+        }
+        let text = texts(&output);
+        for (label, rect) in &text {
+            let expected_y = match label.as_str() {
+                "自动" | "中" => Some(header_y),
+                "收起原文" | "清空" | "复制" | "翻译" => {
+                    Some(control_rect(&ctx, "source_footer").center().y)
+                }
+                "复制译文" | "0 ms" => {
+                    Some(control_rect(&ctx, "translation_footer").center().y)
+                }
+                _ => None,
+            };
+            if let Some(y) = expected_y {
+                assert!(
+                    (rect.center().y - y).abs() < 0.6,
+                    "text {label}: {rect:?}, center={y}"
+                );
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn compact_main_controls_fit_with_long_content_and_no_provider_switch() {
+        for size in [egui::vec2(380.0, 220.0), egui::vec2(500.0, 320.0)] {
+            for ratio in [0.2, 0.33, 0.45, 0.8] {
+                for collapsed in [false, true] {
+                    let status = TranslationStatus::Success(TranslationResult {
+                        translated_text: "Long translated text requiring scrolling. ".repeat(100),
+                        provider: "PROVIDER_MUST_STAY_IN_SETTINGS".into(),
+                        ..TranslationResult::error("source", "unused", "microsoft")
+                    });
+                    let (output, used) = render(size, status, false, ratio, collapsed);
+                    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
+                    assert!(
+                        bounds.contains_rect(used),
+                        "{size:?} ratio={ratio} collapsed={collapsed}: {used:?}"
+                    );
+                    let text = texts(&output);
+                    for label in ["翻译", "复制", "复制译文", "US", "UK", "0 ms"] {
+                        let matches: Vec<_> =
+                            text.iter().filter(|(value, _)| value == label).collect();
+                        assert!(!matches.is_empty(), "missing {label}");
+                        for (_, rect) in matches {
+                            assert!(bounds.contains_rect(*rect), "{label}: {rect:?}");
+                        }
+                    }
+                    for provider in [
+                        "微软翻译",
+                        "DeepSeek",
+                        "OpenAI",
+                        "智谱GLM",
+                        "本地Ollama",
+                        "PROVIDER_MUST_STAY_IN_SETTINGS",
+                    ] {
+                        assert!(
+                            !text.iter().any(|(value, _)| value.contains(provider)),
+                            "main UI exposed {provider}"
+                        );
+                    }
+                    output.drop_without_applying_deltas();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_error_text_does_not_push_footer_outside_window() {
+        let size = egui::vec2(380.0, 220.0);
+        let (output, used) = render(
+            size,
+            TranslationStatus::Error {
+                original_text: "source".into(),
+                message: "Long error message ".repeat(200),
+            },
+            false,
+            0.33,
+            false,
+        );
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
+        assert!(bounds.contains_rect(used), "{used:?}");
+        assert!(
+            texts(&output)
+                .iter()
+                .any(|(value, rect)| value == "复制译文" && bounds.contains_rect(*rect))
+        );
+        output.drop_without_applying_deltas();
+    }
+}

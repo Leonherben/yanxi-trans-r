@@ -60,7 +60,7 @@ fn wide_null(text: &str) -> Vec<u16> {
 }
 
 fn load_tray_hicon() -> Option<HICON> {
-    let ico = include_bytes!("../../assets/icon.ico");
+    let ico = include_bytes!("../../../assets/icon.ico");
     if ico.len() < 6 {
         return None;
     }
