@@ -76,6 +76,9 @@ pub(crate) fn render_settings_view(
                         if cur_sel_p != lock.settings_provider {
                             lock.load_provider_settings(config, &cur_sel_p);
                             lock.active_provider = cur_sel_p.clone();
+                            if cur_sel_p == "microsoft" && lock.active_preset.requires_llm() {
+                                lock.active_preset = crate::models::PromptPreset::Translate;
+                            }
                             config.active_provider = cur_sel_p.clone();
                             let _ = config.save();
                             sync_worker_config(lock, config);

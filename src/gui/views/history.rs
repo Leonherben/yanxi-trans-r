@@ -156,12 +156,22 @@ pub(crate) fn render_history_view(
                                                         );
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(format!(
-                                                                    "{trans} · {}→{} · {}",
-                                                                    entry.source_lang,
-                                                                    entry.target_lang,
-                                                                    provider_badge(&entry.provider)
-                                                                ))
+                                                                egui::RichText::new(if entry.preset == crate::models::PromptPreset::Translate {
+                                                                    format!(
+                                                                        "{trans} · {}→{} · {}",
+                                                                        entry.source_lang,
+                                                                        entry.target_lang,
+                                                                        provider_badge(&entry.provider)
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "{trans} · {}→{} · {} · [{}]",
+                                                                        entry.source_lang,
+                                                                        entry.target_lang,
+                                                                        provider_badge(&entry.provider),
+                                                                        entry.preset.label()
+                                                                    )
+                                                                })
                                                                 .size(10.5)
                                                                 .color(palette.sub),
                                                             )
@@ -285,6 +295,8 @@ mod tests {
             source_lang: "en".into(),
             target_lang: "zh-CN".into(),
             provider: "microsoft".into(),
+            preset: crate::models::PromptPreset::Translate,
+            phonetic: None,
             latency_ms: 15.0,
             is_favorite: true,
             last_accessed_at: "2026-11-29 12:00:00".into(),

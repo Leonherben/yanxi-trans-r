@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use crate::cache::SQLiteCache;
 use crate::config::{AppConfig, provider_display_name};
 use crate::gui::state::{SharedPopupState, TranslationStatus};
-use crate::models::TranslationRequest;
+use crate::models::{PromptPreset, TranslationRequest};
 use crate::translator::create_translator;
 
 pub(crate) struct TranslationJob {
@@ -11,6 +11,7 @@ pub(crate) struct TranslationJob {
     pub source_lang: String,
     pub target_lang: String,
     pub provider_name: String,
+    pub preset: PromptPreset,
     pub request_id: u64,
 }
 
@@ -83,6 +84,7 @@ pub(crate) async fn perform_translation(
         source_lang,
         target_lang,
         provider_name,
+        preset,
         request_id,
     } = job;
     let effective_target = if (source_lang == "auto" || source_lang == "zh-CN")
@@ -93,7 +95,8 @@ pub(crate) async fn perform_translation(
     } else {
         target_lang.as_str()
     };
-    let req = TranslationRequest::with_langs(&text, &source_lang, effective_target);
+    let req = TranslationRequest::with_langs(&text, &source_lang, effective_target)
+        .with_preset(preset);
 
     if !is_latest(&state, request_id) {
         return;
@@ -124,47 +127,58 @@ pub(crate) async fn perform_translation(
     };
 
     if let Some(ref fb_name) = config.fallback_provider {
-        if fb_name != &provider_name && config.providers.contains_key(fb_name) {
-            eprintln!(
-                "[Yanxi] 主引擎 [{provider_name}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
-            );
-            match try_provider_translation(
-                fb_name,
-                &config,
-                &req,
-                &text,
-                &cache,
-                &state,
-                request_id,
-            )
-            .await
-            {
-                Ok((res, hash_key, is_fav)) => {
-                    let notice = format!(
-                        "{} 失败，已自动回退至 {}",
-                        provider_display_name(&provider_name),
-                        provider_display_name(fb_name),
+        if fb_name != &provider_name {
+            if let Some(fb_cfg) = config.providers.get(fb_name) {
+                let block_microsoft_fallback =
+                    req.preset.requires_llm() && fb_cfg.provider_type == "microsoft";
+                if block_microsoft_fallback {
+                    eprintln!(
+                        "[Yanxi] 当前为 [{}] 场景，跳过回退至标准翻译引擎 [{fb_name}]",
+                        req.preset.label()
                     );
-                    publish_success(&state, request_id, res, hash_key, is_fav, Some(notice));
-                    return;
-                }
-                Err(fb_err) => {
-                    if !is_latest(&state, request_id) {
-                        println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
-                        return;
-                    }
-                    publish_status(
+                } else {
+                    eprintln!(
+                        "[Yanxi] 主引擎 [{provider_name}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
+                    );
+                    match try_provider_translation(
+                        fb_name,
+                        &config,
+                        &req,
+                        &text,
+                        &cache,
                         &state,
                         request_id,
-                        TranslationStatus::Error {
-                            original_text: text,
-                            message: format!(
-                                "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
-                                provider_display_name(fb_name)
-                            ),
-                        },
-                    );
-                    return;
+                    )
+                    .await
+                    {
+                        Ok((res, hash_key, is_fav)) => {
+                            let notice = format!(
+                                "{} 失败，已自动回退至 {}",
+                                provider_display_name(&provider_name),
+                                provider_display_name(fb_name),
+                            );
+                            publish_success(&state, request_id, res, hash_key, is_fav, Some(notice));
+                            return;
+                        }
+                        Err(fb_err) => {
+                            if !is_latest(&state, request_id) {
+                                println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
+                                return;
+                            }
+                            publish_status(
+                                &state,
+                                request_id,
+                                TranslationStatus::Error {
+                                    original_text: text,
+                                    message: format!(
+                                        "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
+                                        provider_display_name(fb_name)
+                                    ),
+                                },
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -419,6 +433,7 @@ mod tests {
                 source_lang: "en".into(),
                 target_lang: "zh-CN".into(),
                 provider_name: "deepseek".into(),
+                preset: PromptPreset::Translate,
                 request_id: 1,
             },
             config.clone(),
@@ -439,5 +454,107 @@ mod tests {
             "custom",
         );
         assert_eq!(cached.unwrap().translated_text, "回退译文");
+    }
+
+    #[test]
+    fn llm_preset_refuses_silent_microsoft_fallback_and_allows_openai_fallback() {
+        use crate::config::ProviderConfig;
+        use rusqlite::Connection;
+
+        let fail_url = spawn_mock_http_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let mut config = AppConfig {
+            active_provider: "deepseek".into(),
+            fallback_provider: Some("microsoft".into()),
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                name: "deepseek".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: fail_url.clone(),
+                api_key: "sk-fail".into(),
+                model: "m1".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        state.lock().unwrap().request_seq = 1;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(perform_translation(
+            TranslationJob {
+                text: "transformer".into(),
+                source_lang: "en".into(),
+                target_lang: "zh-CN".into(),
+                provider_name: "deepseek".into(),
+                preset: PromptPreset::Academic,
+                request_id: 1,
+            },
+            config.clone(),
+            cache.clone(),
+            Arc::clone(&state),
+        ));
+        assert!(matches!(
+            state.lock().unwrap().status,
+            TranslationStatus::Error { .. }
+        ));
+
+        let ok_url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"结构化解释"}}]}"#,
+        );
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                name: "deepseek".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: spawn_mock_http_server("500 Internal Server Error", r#"{"error":"boom"}"#),
+                api_key: "sk-fail".into(),
+                model: "m1".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+        config.providers.insert(
+            "custom".into(),
+            ProviderConfig {
+                name: "custom".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: ok_url,
+                api_key: "sk-ok".into(),
+                model: "m2".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+        config.fallback_provider = Some("custom".into());
+        state.lock().unwrap().request_seq = 2;
+        rt.block_on(perform_translation(
+            TranslationJob {
+                text: "transformer".into(),
+                source_lang: "en".into(),
+                target_lang: "zh-CN".into(),
+                provider_name: "deepseek".into(),
+                preset: PromptPreset::Explain,
+                request_id: 2,
+            },
+            config,
+            cache,
+            Arc::clone(&state),
+        ));
+        let locked = state.lock().unwrap();
+        assert!(matches!(
+            &locked.status,
+            TranslationStatus::Success(res)
+                if res.provider == "custom"
+                    && res.preset == PromptPreset::Explain
+                    && res.translated_text == "结构化解释"
+        ));
     }
 }

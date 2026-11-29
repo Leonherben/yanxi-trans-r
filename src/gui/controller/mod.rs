@@ -139,7 +139,7 @@ pub(crate) async fn handle_worker_events(
                         );
                         println!("[Yanxi] 划词事件触发 @ ({}, {}): \"{}\"", pos.0, pos.1, text);
 
-                        let (provider_name, source_lang, target_lang, ctx_to_wake) = {
+                        let (provider_name, preset, source_lang, target_lang, ctx_to_wake) = {
                             let mut lock = match state.lock() {
                                 Ok(l) => l,
                                 Err(_) => continue,
@@ -160,8 +160,16 @@ pub(crate) async fn handle_worker_events(
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
+                            let preset = if lock.active_provider == "microsoft"
+                                && lock.active_preset.requires_llm()
+                            {
+                                crate::models::PromptPreset::Translate
+                            } else {
+                                lock.active_preset
+                            };
                             (
                                 lock.active_provider.clone(),
+                                preset,
                                 lock.source_lang.clone(),
                                 lock.target_lang.clone(),
                                 lock.ctx.clone(),
@@ -205,6 +213,7 @@ pub(crate) async fn handle_worker_events(
                                 source_lang,
                                 target_lang,
                                 provider_name,
+                                preset,
                                 request_id: req_id,
                             },
                             &config,
@@ -262,8 +271,20 @@ pub(crate) async fn handle_worker_events(
             }
             Some(cmd) = rx_cmd.recv() => {
                 match cmd {
-                    GuiCommand::Translate { text, source_lang, target_lang, provider } => {
-                        println!("[Yanxi] 交互翻译请求: \"{}\" -> [{} ({})]", text, provider, target_lang);
+                    GuiCommand::Translate {
+                        text,
+                        source_lang,
+                        target_lang,
+                        provider,
+                        preset,
+                    } => {
+                        println!(
+                            "[Yanxi] 交互翻译请求: \"{}\" -> [{} / {} ({})]",
+                            text,
+                            provider,
+                            preset.as_key(),
+                            target_lang
+                        );
                         next_request_id += 1;
                         let req_id = next_request_id;
                         if let Some(handle) = active_translation_abort.take() {
@@ -275,6 +296,7 @@ pub(crate) async fn handle_worker_events(
                                 source_lang,
                                 target_lang,
                                 provider_name: provider,
+                                preset,
                                 request_id: req_id,
                             },
                             &config,

@@ -1,6 +1,6 @@
 use crate::cache::HistoryEntry;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
-use crate::models::TranslationResult;
+use crate::models::{PromptPreset, TranslationResult};
 use crate::tts::Accent;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -38,6 +38,7 @@ pub enum GuiCommand {
         source_lang: String,
         target_lang: String,
         provider: String,
+        preset: PromptPreset,
     },
     TestProvider {
         provider_name: String,
@@ -83,6 +84,7 @@ pub struct SharedPopupState {
 
     // 提供商与语言
     pub active_provider: String,
+    pub active_preset: PromptPreset,
     pub source_lang: String,
     pub target_lang: String,
     pub available_providers: Vec<String>,
@@ -179,6 +181,7 @@ impl SharedPopupState {
             should_update_pos: false,
             edit_text: String::new(),
             active_provider: active_p.clone(),
+            active_preset: PromptPreset::Translate,
             source_lang: config.source_lang.clone(),
             target_lang: config.target_lang.clone(),
             available_providers: available,
@@ -249,12 +252,19 @@ impl SharedPopupState {
         };
         self.request_repaint();
 
+        let preset = if provider == "microsoft" && self.active_preset.requires_llm() {
+            PromptPreset::Translate
+        } else {
+            self.active_preset
+        };
+
         if let Some(ref tx) = self.tx_command {
             let _ = tx.send(GuiCommand::Translate {
                 text: trimmed.to_string(),
                 source_lang: self.source_lang.clone(),
                 target_lang: self.target_lang.clone(),
                 provider: provider.to_string(),
+                preset,
             });
         }
     }
@@ -427,6 +437,7 @@ impl SharedPopupState {
         self.edit_text = entry.original_text.clone();
         self.source_lang = entry.source_lang.clone();
         self.target_lang = entry.target_lang.clone();
+        self.active_preset = entry.preset;
         self.status = TranslationStatus::Success(TranslationResult {
             original_text: entry.original_text.clone(),
             translated_text: entry.translated_text.clone(),
@@ -435,8 +446,9 @@ impl SharedPopupState {
             provider: entry.provider.clone(),
             latency_ms: 0.0,
             from_cache: true,
-            phonetic: None,
+            phonetic: entry.phonetic.clone(),
             detected_lang: None,
+            preset: entry.preset,
         });
         self.current_hash_key = Some(entry.hash_key.clone());
         self.current_is_favorite = entry.is_favorite;
@@ -607,6 +619,7 @@ mod tests {
             from_cache: detected.is_none(),
             phonetic: None,
             detected_lang: detected.map(str::to_owned),
+            preset: PromptPreset::Translate,
         });
         state
     }
