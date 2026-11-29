@@ -43,6 +43,13 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        eprintln!(
+            "[Yanxi] 提示：检测到 Wayland 会话；当前选区监听、全局热键与窗口定位依赖 X11/XWayland，如遇异常可通过 WINIT_UNIX_BACKEND=x11 运行。"
+        );
+    }
+
     let config = AppConfig::load();
     let cache = SQLiteCache::new()?;
 
