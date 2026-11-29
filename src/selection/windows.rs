@@ -475,9 +475,8 @@ impl SelectionListener for WindowsSelectionListener {
                 hook_tid.store(0, Ordering::SeqCst);
                 is_running_hook.store(false, Ordering::SeqCst);
             })
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.stop();
-                e
             })?;
 
         Ok(())

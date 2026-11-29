@@ -30,6 +30,7 @@ impl SelectionDedup {
         true
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn clear(&mut self) {
         self.last = None;
     }

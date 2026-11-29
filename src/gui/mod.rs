@@ -123,33 +123,38 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                 let snapshot = if let Ok(mut lock) = state_hotkey.lock() {
                     apply_hotkey_selection(&mut lock, selection.as_deref());
-                    let mut x11_move: Option<WindowMoveRequest<u32>> = None;
-                    let mut x11_raise: Option<u32> = None;
-                    if lock.is_visible && !lock.is_pinned {
-                        #[cfg(target_os = "linux")]
-                        {
-                            (x11_move, x11_raise) =
-                                platform::x11_window::prepare_hotkey_follow_x11(&mut lock);
-                        }
-                        #[cfg(windows)]
-                        {
-                            if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
-                                lock.screen_origin = (ox, oy);
-                                lock.screen_size = (s_w, s_h);
-                                lock.cursor_pos = (px, py);
-                                let (win_w, win_h) = lock.window_size;
-                                let target_pos = SharedPopupState::compute_target_pos_in_bounds(
-                                    px,
-                                    py,
-                                    win_w,
-                                    win_h,
-                                    (ox, oy, s_w, s_h),
-                                );
-                                lock.window_pos = Some(target_pos);
+                    let (x11_move, x11_raise): (Option<WindowMoveRequest<u32>>, Option<u32>) =
+                        if lock.is_visible && !lock.is_pinned {
+                            lock.should_update_pos = true;
+                            #[cfg(target_os = "linux")]
+                            {
+                                platform::x11_window::prepare_hotkey_follow_x11(&mut lock)
                             }
-                        }
-                        lock.should_update_pos = true;
-                    }
+                            #[cfg(windows)]
+                            {
+                                if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
+                                    lock.screen_origin = (ox, oy);
+                                    lock.screen_size = (s_w, s_h);
+                                    lock.cursor_pos = (px, py);
+                                    let (win_w, win_h) = lock.window_size;
+                                    let target_pos = SharedPopupState::compute_target_pos_in_bounds(
+                                        px,
+                                        py,
+                                        win_w,
+                                        win_h,
+                                        (ox, oy, s_w, s_h),
+                                    );
+                                    lock.window_pos = Some(target_pos);
+                                }
+                                (None, None)
+                            }
+                            #[cfg(not(any(target_os = "linux", windows)))]
+                            {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
                     if lock.is_visible {
                         lock.pending_win32_show = Some(true);
                     }
