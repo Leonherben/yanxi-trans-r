@@ -62,6 +62,7 @@ pub(crate) async fn handle_worker_events(
     state: Arc<Mutex<SharedPopupState>>,
     mut config: AppConfig,
     cache: SQLiteCache,
+    tray_handle: Option<Arc<platform::TrayHandle>>,
 ) {
     let mut next_request_id: u64 = 0;
     let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
@@ -308,8 +309,32 @@ pub(crate) async fn handle_worker_events(
                     }
                     GuiCommand::SaveConfig(new_cfg) => {
                         let _ = new_cfg.save();
+                        platform::update_tray_mode(
+                            tray_handle.as_deref(),
+                            new_cfg.selection.get_mode(),
+                        );
                         config = new_cfg;
                         println!("[Yanxi] 💾 配置已成功保存至磁盘");
+                    }
+                    GuiCommand::SetSelectionMode(mode) => {
+                        config.selection.set_mode(mode);
+                        let _ = config.save();
+                        if let Ok(mut lock) = state.lock() {
+                            lock.selection_mode = mode;
+                            lock.request_repaint();
+                        }
+                        platform::update_tray_mode(tray_handle.as_deref(), mode);
+                    }
+                    GuiCommand::OpenSettings => {
+                        if let Ok(mut lock) = state.lock() {
+                            lock.mark_shown(std::time::Instant::now());
+                            lock.active_view = ActiveView::Settings;
+                            lock.confirm_clear_history = false;
+                            let active_p = lock.active_provider.clone();
+                            lock.load_provider_settings(&config, &active_p);
+                            lock.pending_win32_show = Some(true);
+                            lock.request_repaint();
+                        }
                     }
                     GuiCommand::LoadHistory {
                         only_favorites,

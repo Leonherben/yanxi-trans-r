@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod tray_linux;
 #[cfg(windows)]
 pub(crate) mod tray_win32;
 #[cfg(windows)]
@@ -5,7 +7,78 @@ pub(crate) mod win32_window;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11_window;
 
+use std::sync::Arc;
+
+use crate::config::SelectionMode;
 use crate::gui::state::SharedPopupState;
+
+#[derive(Clone)]
+pub(crate) struct TrayCallbacks {
+    pub on_toggle: Arc<dyn Fn() + Send + Sync>,
+    pub on_history: Arc<dyn Fn() + Send + Sync>,
+    pub on_settings: Arc<dyn Fn() + Send + Sync>,
+    pub on_set_mode: Arc<dyn Fn(SelectionMode) + Send + Sync>,
+    pub on_exit: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub(crate) struct TrayHandle {
+    #[cfg(target_os = "linux")]
+    inner: tray_linux::LinuxTrayHandle,
+    #[cfg(windows)]
+    _inner: tray_win32::Win32TrayHandle,
+}
+
+pub(crate) fn start_tray(
+    rt_handle: &tokio::runtime::Handle,
+    initial_mode: SelectionMode,
+    initial_tooltip: &str,
+    callbacks: TrayCallbacks,
+) -> Option<TrayHandle> {
+    #[cfg(target_os = "linux")]
+    {
+        tray_linux::start_tray_icon(rt_handle, initial_mode, initial_tooltip, callbacks)
+            .map(|inner| TrayHandle { inner })
+    }
+    #[cfg(windows)]
+    {
+        let _ = rt_handle;
+        tray_win32::start_tray_icon(initial_mode, initial_tooltip, callbacks)
+            .map(|_inner| TrayHandle { _inner })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (rt_handle, initial_mode, initial_tooltip, callbacks);
+        None
+    }
+}
+
+pub(crate) fn update_tray_tooltip(handle: Option<&TrayHandle>, tip: &str) {
+    #[cfg(target_os = "linux")]
+    if let Some(h) = handle {
+        tray_linux::update_tooltip(&h.inner, tip);
+    }
+    #[cfg(windows)]
+    {
+        let _ = handle;
+        tray_win32::update_tooltip(tip);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (handle, tip);
+}
+
+pub(crate) fn update_tray_mode(handle: Option<&TrayHandle>, mode: SelectionMode) {
+    #[cfg(target_os = "linux")]
+    if let Some(h) = handle {
+        tray_linux::update_mode(&h.inner, mode);
+    }
+    #[cfg(windows)]
+    {
+        let _ = handle;
+        tray_win32::update_mode(mode);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (handle, mode);
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowMoveRequest<H> {

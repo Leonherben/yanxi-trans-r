@@ -48,6 +48,8 @@ pub enum GuiCommand {
         accent: Accent,
     },
     SaveConfig(AppConfig),
+    SetSelectionMode(SelectionMode),
+    OpenSettings,
     LoadHistory {
         only_favorites: bool,
         query: String,

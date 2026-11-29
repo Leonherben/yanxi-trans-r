@@ -15,9 +15,7 @@ use controller::{apply_hotkey_selection, handle_worker_events};
 use platform::{ScreenMetrics, WindowMoveRequest};
 pub use platform::{default_window_size, default_window_size_for_dpi};
 use popup::PopupApp;
-#[cfg(windows)]
-use state::ActiveView;
-use state::{GuiCommand, SharedPopupState};
+use state::{ActiveView, GuiCommand, SharedPopupState};
 
 pub fn load_app_icon() -> Option<Arc<eframe::egui::IconData>> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")).ok()?;
@@ -104,7 +102,15 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     });
 
-    // 5. 注册全局快捷键监听 (默认 Alt + Q，支持动态热重载)
+    // 5. 构建 Tokio 运行时（托盘与后台异步任务共享）
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let rt_handle = rt.handle().clone();
+
+    let tray_handle = build_system_tray(&rt_handle, &state, &config);
+
+    // 6. 注册全局快捷键监听 (默认 Alt + Q，支持动态热重载)
     // Offload selection capture & state updates from the native hotkey loop so UIA/clipboard
     // fallback never stalls WM_HOTKEY message delivery.
     let (hk_tx, hk_rx) = std::sync::mpsc::sync_channel::<()>(2);
@@ -207,6 +213,7 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         lock.tx_hotkey = Some(tx_hotkey);
     }
     let state_hotkey_status = Arc::clone(&state);
+    let tray_hotkey_status = tray_handle.clone();
     let initial_hotkey = config.selection.hotkey.clone();
     start_global_hotkey_listener(
         initial_hotkey,
@@ -216,15 +223,12 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
         move |ok, message| {
             println!("[Yanxi Hotkey] {message}");
-            #[cfg(windows)]
-            {
-                let tip = if ok {
-                    "言蹊翻译（已启用全局热键）"
-                } else {
-                    "言蹊翻译（热键不可用，右键打开设置）"
-                };
-                platform::tray_win32::update_tooltip(tip);
-            }
+            let tip = if ok {
+                "言蹊翻译（已启用全局热键）"
+            } else {
+                "言蹊翻译（热键不可用，右键打开设置）"
+            };
+            platform::update_tray_tooltip(tray_hotkey_status.as_deref(), tip);
             if let Ok(mut lock) = state_hotkey_status.lock() {
                 lock.hotkey_feedback = Some((ok, message));
                 lock.request_repaint();
@@ -232,114 +236,25 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
     );
 
-    #[cfg(windows)]
-    let _win_tray = {
-        let state_toggle = Arc::clone(&state);
-        let state_settings = Arc::clone(&state);
-        let state_exit = Arc::clone(&state);
-        let config_tray = config.clone();
-        platform::tray_win32::start_tray_icon(
-            move || {
-                let win32_cursor_area =
-                    platform::win32_window::cursor_pos_win32().map(|(px, py)| {
-                        let (ox, oy, s_w, s_h) =
-                            platform::win32_window::monitor_work_area_for_point(px, py);
-                        (px, py, ox, oy, s_w, s_h)
-                    });
-                let snapshot = if let Ok(mut lock) = state_toggle.lock() {
-                    if lock.is_visible {
-                        lock.hide_explicit();
-                    } else {
-                        lock.mark_shown(std::time::Instant::now());
-                        if !lock.is_pinned {
-                            if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
-                                lock.screen_origin = (ox, oy);
-                                lock.screen_size = (s_w, s_h);
-                                lock.cursor_pos = (px, py);
-                                let (win_w, win_h) = lock.window_size;
-                                let target_pos = SharedPopupState::compute_target_pos_in_bounds(
-                                    px,
-                                    py,
-                                    win_w,
-                                    win_h,
-                                    (ox, oy, s_w, s_h),
-                                );
-                                lock.window_pos = Some(target_pos);
-                            }
-                            lock.should_update_pos = true;
-                        }
-                        lock.pending_win32_show = Some(true);
-                    }
-                    Some((lock.is_visible, lock.win32_hwnd, lock.ctx.clone()))
-                } else {
-                    None
-                };
-                if let Some((is_visible, win32_hwnd, ctx)) = snapshot {
-                    if is_visible {
-                        if let Some(hwnd) = win32_hwnd {
-                            platform::win32_window::wake_win32_window(hwnd);
-                        }
-                    }
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }
-            },
-            move || {
-                let snapshot = if let Ok(mut lock) = state_settings.lock() {
-                    lock.mark_shown(std::time::Instant::now());
-                    lock.active_view = ActiveView::Settings;
-                    let active_p = lock.active_provider.clone();
-                    lock.load_provider_settings(&config_tray, &active_p);
-                    lock.pending_win32_show = Some(true);
-                    Some((lock.win32_hwnd, lock.ctx.clone()))
-                } else {
-                    None
-                };
-                if let Some((win32_hwnd, ctx)) = snapshot {
-                    if let Some(hwnd) = win32_hwnd {
-                        platform::win32_window::wake_win32_window(hwnd);
-                    }
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }
-            },
-            move || {
-                let ctx = if let Ok(mut lock) = state_exit.lock() {
-                    lock.pending_win32_quit = true;
-                    lock.ctx.clone()
-                } else {
-                    None
-                };
-                if let Some(ctx) = ctx {
-                    ctx.request_repaint();
-                }
-            },
-        )
-    };
-
-    // 6. 启动后台 Tokio 异步工作运行时
+    // 7. 启动后台 Tokio 异步工作运行时
     let state_clone = Arc::clone(&state);
     let config_clone = config.clone();
     let cache_clone = cache.clone();
+    let tray_worker = tray_handle.clone();
 
     std::thread::Builder::new()
         .name("yanxi-async-worker".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[Yanxi] 无法创建 Tokio 异步运行时: {e}");
-                    return;
-                }
-            };
-
             rt.block_on(async {
-                handle_worker_events(rx_sel, rx_cmd, state_clone, config_clone, cache_clone).await;
+                handle_worker_events(
+                    rx_sel,
+                    rx_cmd,
+                    state_clone,
+                    config_clone,
+                    cache_clone,
+                    tray_worker,
+                )
+                .await;
             });
         })?;
 
@@ -481,7 +396,161 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .map_err(|e| e.to_string())?;
 
+    drop(tray_handle);
     Ok(())
+}
+
+fn build_system_tray(
+    rt_handle: &tokio::runtime::Handle,
+    state: &Arc<Mutex<SharedPopupState>>,
+    config: &AppConfig,
+) -> Option<Arc<platform::TrayHandle>> {
+    let state_toggle = Arc::clone(state);
+    let state_history = Arc::clone(state);
+    let state_settings = Arc::clone(state);
+    let state_mode = Arc::clone(state);
+    let state_exit = Arc::clone(state);
+
+    let initial_tip = format!("言蹊翻译 ({})", config.selection.hotkey);
+    let callbacks = platform::TrayCallbacks {
+        on_toggle: Arc::new(move || {
+            show_or_toggle_from_tray(&state_toggle, true, |_| {});
+        }),
+        on_history: Arc::new(move || {
+            show_or_toggle_from_tray(&state_history, false, |lock| {
+                lock.active_view = ActiveView::History;
+                lock.confirm_clear_history = false;
+                lock.request_history_load();
+            });
+        }),
+        on_settings: Arc::new(move || {
+            show_or_toggle_from_tray(&state_settings, false, |lock| {
+                lock.active_view = ActiveView::Settings;
+                lock.confirm_clear_history = false;
+                if let Some(ref tx) = lock.tx_command {
+                    let _ = tx.send(GuiCommand::OpenSettings);
+                }
+            });
+        }),
+        on_set_mode: Arc::new(move |mode| {
+            if let Ok(lock) = state_mode.lock() {
+                if let Some(ref tx) = lock.tx_command {
+                    let _ = tx.send(GuiCommand::SetSelectionMode(mode));
+                }
+            }
+        }),
+        on_exit: Arc::new(move || {
+            let snapshot = if let Ok(mut lock) = state_exit.lock() {
+                lock.pending_win32_quit = true;
+                Some((lock.win32_hwnd, lock.ctx.clone()))
+            } else {
+                None
+            };
+            if let Some((win32_hwnd, ctx)) = snapshot {
+                #[cfg(windows)]
+                if let Some(hwnd) = win32_hwnd {
+                    platform::win32_window::wake_win32_window(hwnd);
+                }
+                let _ = win32_hwnd;
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            }
+        }),
+    };
+
+    platform::start_tray(
+        rt_handle,
+        config.selection.get_mode(),
+        &initial_tip,
+        callbacks,
+    )
+    .map(Arc::new)
+}
+
+fn show_or_toggle_from_tray(
+    state: &Arc<Mutex<SharedPopupState>>,
+    toggle_if_visible: bool,
+    on_show: impl FnOnce(&mut SharedPopupState),
+) {
+    #[cfg(windows)]
+    let win32_cursor_area = platform::win32_window::cursor_pos_win32().map(|(px, py)| {
+        let (ox, oy, s_w, s_h) = platform::win32_window::monitor_work_area_for_point(px, py);
+        (px, py, ox, oy, s_w, s_h)
+    });
+    #[cfg(not(windows))]
+    let cursor_area = platform::cursor_pos_screen();
+
+    let snapshot = if let Ok(mut lock) = state.lock() {
+        if toggle_if_visible && lock.is_visible {
+            lock.hide_explicit();
+        } else {
+            let was_visible = lock.is_visible;
+            lock.mark_shown(std::time::Instant::now());
+            if !was_visible && !lock.is_pinned {
+                #[cfg(windows)]
+                if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
+                    lock.screen_origin = (ox, oy);
+                    lock.screen_size = (s_w, s_h);
+                    lock.cursor_pos = (px, py);
+                    let (win_w, win_h) = lock.window_size;
+                    lock.window_pos = Some(SharedPopupState::compute_target_pos_in_bounds(
+                        px,
+                        py,
+                        win_w,
+                        win_h,
+                        (ox, oy, s_w, s_h),
+                    ));
+                    lock.should_update_pos = true;
+                }
+                #[cfg(not(windows))]
+                if let Some((px, py)) = cursor_area {
+                    lock.cursor_pos = (px, py);
+                    let (ox, oy) = lock.screen_origin;
+                    let (s_w, s_h) = lock.screen_size;
+                    let (win_w, win_h) = lock.window_size;
+                    lock.window_pos = Some(SharedPopupState::compute_target_pos_in_bounds(
+                        px,
+                        py,
+                        win_w,
+                        win_h,
+                        (ox, oy, s_w, s_h),
+                    ));
+                    lock.should_update_pos = true;
+                }
+            }
+            on_show(&mut lock);
+            lock.pending_win32_show = Some(true);
+        }
+        Some((
+            lock.is_visible,
+            lock.is_pinned,
+            lock.x11_window,
+            lock.win32_hwnd,
+            lock.ctx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    if let Some((is_visible, is_pinned, x11_win, win32_hwnd, ctx)) = snapshot {
+        if is_visible {
+            #[cfg(target_os = "linux")]
+            if !is_pinned {
+                if let Some(win) = x11_win {
+                    platform::x11_window::raise_window_x11(win);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(hwnd) = win32_hwnd {
+                platform::win32_window::wake_win32_window(hwnd);
+            }
+        }
+        let _ = (is_pinned, x11_win, win32_hwnd);
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
 }
 
 #[cfg(test)]
