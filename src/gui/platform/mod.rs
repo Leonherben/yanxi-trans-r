@@ -21,11 +21,12 @@ pub(crate) struct TrayCallbacks {
     pub on_exit: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[derive(Clone)]
 pub(crate) struct TrayHandle {
     #[cfg(target_os = "linux")]
-    inner: tray_linux::LinuxTrayHandle,
+    inner: Arc<tray_linux::LinuxTrayHandle>,
     #[cfg(windows)]
-    _inner: tray_win32::Win32TrayHandle,
+    _inner: Arc<tray_win32::Win32TrayHandle>,
 }
 
 pub(crate) fn start_tray(
@@ -37,13 +38,18 @@ pub(crate) fn start_tray(
     #[cfg(target_os = "linux")]
     {
         tray_linux::start_tray_icon(rt_handle, initial_mode, initial_tooltip, callbacks)
-            .map(|inner| TrayHandle { inner })
+            .map(|inner| TrayHandle {
+                inner: Arc::new(inner),
+            })
     }
     #[cfg(windows)]
     {
         let _ = rt_handle;
-        tray_win32::start_tray_icon(initial_mode, initial_tooltip, callbacks)
-            .map(|_inner| TrayHandle { _inner })
+        tray_win32::start_tray_icon(initial_mode, initial_tooltip, callbacks).map(|inner| {
+            TrayHandle {
+                _inner: Arc::new(inner),
+            }
+        })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

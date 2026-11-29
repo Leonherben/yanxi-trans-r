@@ -128,6 +128,14 @@ impl SQLiteCache {
     }
 
     pub fn get(&self, req: &TranslationRequest, provider: &str) -> Option<TranslationResult> {
+        self.get_entry(req, provider).map(|(res, _, _)| res)
+    }
+
+    pub fn get_entry(
+        &self,
+        req: &TranslationRequest,
+        provider: &str,
+    ) -> Option<(TranslationResult, String, bool)> {
         let clean = req.clean_text();
         let hash_key = Self::compute_hash(&clean, &req.source_lang, &req.target_lang, provider);
 
@@ -136,42 +144,46 @@ impl SQLiteCache {
         // 1. 精确哈希键匹配
         let mut stmt = conn
             .prepare(
-                "SELECT original_text, translated_text, source_lang, target_lang, provider
+                "SELECT original_text, translated_text, source_lang, target_lang, provider, is_favorite
                  FROM translation_cache WHERE hash_key = ?1",
             )
             .ok()?;
 
         let mut rows = stmt
             .query_map(params![hash_key], |row| {
-                Ok(TranslationResult {
-                    original_text: row.get(0)?,
-                    translated_text: row.get(1)?,
-                    source_lang: row.get(2)?,
-                    target_lang: row.get(3)?,
-                    provider: row.get(4)?,
-                    latency_ms: 0.0,
-                    from_cache: true,
-                    phonetic: None,
-                    detected_lang: None,
-                })
+                let is_favorite: i64 = row.get(5)?;
+                Ok((
+                    TranslationResult {
+                        original_text: row.get(0)?,
+                        translated_text: row.get(1)?,
+                        source_lang: row.get(2)?,
+                        target_lang: row.get(3)?,
+                        provider: row.get(4)?,
+                        latency_ms: 0.0,
+                        from_cache: true,
+                        phonetic: None,
+                        detected_lang: None,
+                    },
+                    is_favorite != 0,
+                ))
             })
             .ok()?;
 
-        if let Some(Ok(res)) = rows.next() {
+        if let Some(Ok((res, is_fav))) = rows.next() {
             drop(rows);
             drop(stmt);
             let _ = conn.execute(
                 "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                 params![hash_key],
             );
-            return Some(res);
+            return Some((res, hash_key, is_fav));
         }
 
         // 2. 智能模糊匹配：若查询源语言为 auto，自动命中已缓存的目标语言相同条目
         if req.source_lang == "auto" {
             let mut stmt2 = conn
                 .prepare(
-                    "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider
+                    "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, is_favorite
                      FROM translation_cache
                      WHERE original_text = ?1 AND target_lang = ?2 AND provider = ?3
                      ORDER BY last_accessed_at DESC LIMIT 1",
@@ -181,6 +193,7 @@ impl SQLiteCache {
             let mut rows2 = stmt2
                 .query_map(params![clean, req.target_lang, provider], |row| {
                     let hk: String = row.get(0)?;
+                    let is_favorite: i64 = row.get(6)?;
                     Ok((
                         hk,
                         TranslationResult {
@@ -194,27 +207,28 @@ impl SQLiteCache {
                             phonetic: None,
                             detected_lang: None,
                         },
+                        is_favorite != 0,
                     ))
                 })
                 .ok()?;
 
-            if let Some(Ok((hk, res))) = rows2.next() {
+            if let Some(Ok((hk, res, is_fav))) = rows2.next() {
                 drop(rows2);
                 drop(stmt2);
                 let _ = conn.execute(
                     "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                     params![hk],
                 );
-                return Some(res);
+                return Some((res, hk, is_fav));
             }
         }
 
         None
     }
 
-    pub fn put(&self, res: &TranslationResult) {
+    pub fn put(&self, res: &TranslationResult) -> Option<String> {
         if !res.is_success() {
-            return;
+            return None;
         }
 
         let hash_key = Self::compute_hash(
@@ -224,29 +238,34 @@ impl SQLiteCache {
             &res.provider,
         );
 
-        if let Ok(conn) = self.conn.lock() {
-            if let Err(e) = conn.execute(
-                "INSERT INTO translation_cache (
-                    hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, last_accessed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP)
-                 ON CONFLICT(hash_key) DO UPDATE SET
-                    translated_text = excluded.translated_text,
-                    latency_ms = excluded.latency_ms,
-                    last_accessed_at = CURRENT_TIMESTAMP,
-                    access_count = translation_cache.access_count + 1",
-                params![
-                    hash_key,
-                    res.original_text,
-                    res.translated_text,
-                    res.source_lang,
-                    res.target_lang,
-                    res.provider,
-                    res.latency_ms
-                ],
-            ) {
-                eprintln!("[Yanxi Cache] 写入缓存失败: {e}");
-            }
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
+
+        if let Err(e) = conn.execute(
+            "INSERT INTO translation_cache (
+                hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, last_accessed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CURRENT_TIMESTAMP)
+             ON CONFLICT(hash_key) DO UPDATE SET
+                translated_text = excluded.translated_text,
+                latency_ms = excluded.latency_ms,
+                last_accessed_at = CURRENT_TIMESTAMP,
+                access_count = translation_cache.access_count + 1",
+            params![
+                hash_key,
+                res.original_text,
+                res.translated_text,
+                res.source_lang,
+                res.target_lang,
+                res.provider,
+                res.latency_ms
+            ],
+        ) {
+            eprintln!("[Yanxi Cache] 写入缓存失败: {e}");
+            return None;
         }
+
+        Some(hash_key)
     }
 
     pub fn list_history(
@@ -532,5 +551,33 @@ mod tests {
 
         assert_eq!(cache.clear_history(false).unwrap(), 1);
         assert!(cache.list_history(false, "", 20).is_empty());
+    }
+
+    #[test]
+    fn get_entry_returns_real_hash_key_and_favorite_on_auto_fuzzy_hit() {
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let stored_res = TranslationResult {
+            original_text: "hello".to_string(),
+            translated_text: "你好".to_string(),
+            source_lang: "en".to_string(),
+            target_lang: "zh-CN".to_string(),
+            provider: "microsoft".to_string(),
+            latency_ms: 12.0,
+            from_cache: false,
+            phonetic: None,
+            detected_lang: None,
+        };
+        let written_key = cache.put(&stored_res).expect("write should return hash_key");
+        let auto_key = SQLiteCache::compute_hash("hello", "auto", "zh-CN", "microsoft");
+        assert_ne!(written_key, auto_key);
+        assert!(cache.toggle_favorite(&written_key).unwrap());
+
+        let auto_req = TranslationRequest::with_langs("hello", "auto", "zh-CN");
+        let (hit, hit_key, is_fav) = cache
+            .get_entry(&auto_req, "microsoft")
+            .expect("auto query should fuzzy-hit en entry");
+        assert_eq!(hit.translated_text, "你好");
+        assert_eq!(hit_key, written_key);
+        assert!(is_fav);
     }
 }

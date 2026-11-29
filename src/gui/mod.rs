@@ -228,7 +228,7 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             } else {
                 "言蹊翻译（热键不可用，右键打开设置）"
             };
-            platform::update_tray_tooltip(tray_hotkey_status.as_deref(), tip);
+            platform::update_tray_tooltip(tray_hotkey_status.as_ref(), tip);
             if let Ok(mut lock) = state_hotkey_status.lock() {
                 lock.hotkey_feedback = Some((ok, message));
                 lock.request_repaint();
@@ -404,7 +404,7 @@ fn build_system_tray(
     rt_handle: &tokio::runtime::Handle,
     state: &Arc<Mutex<SharedPopupState>>,
     config: &AppConfig,
-) -> Option<Arc<platform::TrayHandle>> {
+) -> Option<platform::TrayHandle> {
     let state_toggle = Arc::clone(state);
     let state_history = Arc::clone(state);
     let state_settings = Arc::clone(state);
@@ -465,7 +465,6 @@ fn build_system_tray(
         &initial_tip,
         callbacks,
     )
-    .map(Arc::new)
 }
 
 fn show_or_toggle_from_tray(

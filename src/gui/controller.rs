@@ -62,7 +62,7 @@ pub(crate) async fn handle_worker_events(
     state: Arc<Mutex<SharedPopupState>>,
     mut config: AppConfig,
     cache: SQLiteCache,
-    tray_handle: Option<Arc<platform::TrayHandle>>,
+    tray_handle: Option<platform::TrayHandle>,
 ) {
     let mut next_request_id: u64 = 0;
     let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
@@ -310,7 +310,7 @@ pub(crate) async fn handle_worker_events(
                     GuiCommand::SaveConfig(new_cfg) => {
                         let _ = new_cfg.save();
                         platform::update_tray_mode(
-                            tray_handle.as_deref(),
+                            tray_handle.as_ref(),
                             new_cfg.selection.get_mode(),
                         );
                         config = new_cfg;
@@ -323,7 +323,7 @@ pub(crate) async fn handle_worker_events(
                             lock.selection_mode = mode;
                             lock.request_repaint();
                         }
-                        platform::update_tray_mode(tray_handle.as_deref(), mode);
+                        platform::update_tray_mode(tray_handle.as_ref(), mode);
                     }
                     GuiCommand::OpenSettings => {
                         if let Ok(mut lock) = state.lock() {
@@ -393,16 +393,9 @@ pub(crate) async fn perform_translation(
         return;
     }
 
-    // 1. 本地缓存秒开
-    if let Some(cached) = cache.get(&req, &provider_name) {
+    // 1. 本地缓存秒开（直接透传真实主键与收藏状态，避免 auto 模糊命中时键漂移）
+    if let Some((cached, hash_key, is_fav)) = cache.get_entry(&req, &provider_name) {
         println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        let hash_key = SQLiteCache::compute_hash(
-            &cached.original_text,
-            &cached.source_lang,
-            &cached.target_lang,
-            &cached.provider,
-        );
-        let is_fav = cache.is_favorite(&hash_key);
         publish_success(&state, request_id, cached, hash_key, is_fav);
         return;
     }
@@ -441,13 +434,14 @@ pub(crate) async fn perform_translation(
                 "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
                 res.latency_ms, res.translated_text
             );
-            cache.put(&res);
-            let hash_key = SQLiteCache::compute_hash(
-                &res.original_text,
-                &res.source_lang,
-                &res.target_lang,
-                &res.provider,
-            );
+            let hash_key = cache.put(&res).unwrap_or_else(|| {
+                SQLiteCache::compute_hash(
+                    &res.original_text,
+                    &res.source_lang,
+                    &res.target_lang,
+                    &res.provider,
+                )
+            });
             let is_fav = cache.is_favorite(&hash_key);
             publish_success(&state, request_id, res, hash_key, is_fav);
         }
@@ -484,6 +478,8 @@ fn spawn_translation_task(
 ) -> tokio::task::AbortHandle {
     if let Ok(mut lock) = state.lock() {
         lock.request_seq = job.request_id;
+        lock.current_hash_key = None;
+        lock.current_is_favorite = false;
         lock.request_repaint();
     }
     let state_task = Arc::clone(state);
@@ -507,6 +503,8 @@ fn append_streaming_delta(
     }
     if let Ok(mut lock) = state.lock() {
         if lock.request_seq == request_id {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
             match &mut lock.status {
                 TranslationStatus::Streaming { partial_text, .. } => {
                     partial_text.push_str(delta);
