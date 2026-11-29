@@ -186,6 +186,23 @@ pub(crate) fn render_translator_view(
                         });
                         ui.ctx().request_repaint_after(Duration::from_millis(80));
                     }
+                    TranslationStatus::Streaming { partial_text, .. } => {
+                        if !partial_text.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(partial_text)
+                                        .size(theme::FS_TRANS)
+                                        .color(theme::INK),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(theme::SUB, "生成中…");
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    }
                     TranslationStatus::Success(result) => {
                         ui.add(
                             egui::Label::new(
@@ -224,6 +241,7 @@ pub(crate) fn render_translator_view(
                     TranslationStatus::Success(result) if result.from_cache => "缓存".into(),
                     TranslationStatus::Success(result) => format!("{:.0} ms", result.latency_ms),
                     TranslationStatus::Loading { .. } => "翻译中".into(),
+                    TranslationStatus::Streaming { .. } => "生成中".into(),
                     TranslationStatus::Error { .. } => "失败".into(),
                     TranslationStatus::Idle => "就绪".into(),
                 };
@@ -240,6 +258,9 @@ pub(crate) fn render_translator_view(
                     {
                         let text = match &status {
                             TranslationStatus::Success(result) => result.translated_text.clone(),
+                            TranslationStatus::Streaming { partial_text, .. } => {
+                                partial_text.clone()
+                            }
                             _ => lock.edit_text.clone(),
                         };
                         if !text.is_empty() {

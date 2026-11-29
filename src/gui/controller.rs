@@ -64,7 +64,7 @@ pub(crate) async fn handle_worker_events(
     cache: SQLiteCache,
 ) {
     let mut next_request_id: u64 = 0;
-    let mut latest_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
 
     loop {
         tokio::select! {
@@ -195,31 +195,21 @@ pub(crate) async fn handle_worker_events(
 
                         next_request_id += 1;
                         let req_id = next_request_id;
-                        if let Ok(mut lock) = state.lock() {
-                            lock.request_seq = req_id;
-                            lock.request_repaint();
-                        }
-                        if let Some(handle) = latest_handle.take() {
+                        if let Some(handle) = active_translation_abort.take() {
                             handle.abort();
                         }
-                        let state_task = Arc::clone(&state);
-                        let cache_task = cache.clone();
-                        let config_task = config.clone();
-                        latest_handle = Some(tokio::spawn(async move {
-                            perform_translation(
-                                TranslationJob {
-                                    text,
-                                    source_lang,
-                                    target_lang,
-                                    provider_name,
-                                    request_id: req_id,
-                                },
-                                config_task,
-                                cache_task,
-                                state_task,
-                            )
-                            .await;
-                        }));
+                        active_translation_abort = Some(spawn_translation_task(
+                            TranslationJob {
+                                text,
+                                source_lang,
+                                target_lang,
+                                provider_name,
+                                request_id: req_id,
+                            },
+                            &config,
+                            &cache,
+                            &state,
+                        ));
                     }
                     SelectionEvent::Cleared { .. } => {
                         // 选区取消时不粗暴关闭悬浮窗，保留窗口供用户查阅译文、发音及复制。
@@ -275,31 +265,21 @@ pub(crate) async fn handle_worker_events(
                         println!("[Yanxi] 交互翻译请求: \"{}\" -> [{} ({})]", text, provider, target_lang);
                         next_request_id += 1;
                         let req_id = next_request_id;
-                        if let Ok(mut lock) = state.lock() {
-                            lock.request_seq = req_id;
-                            lock.request_repaint();
-                        }
-                        if let Some(handle) = latest_handle.take() {
+                        if let Some(handle) = active_translation_abort.take() {
                             handle.abort();
                         }
-                        let state_task = Arc::clone(&state);
-                        let cache_task = cache.clone();
-                        let config_task = config.clone();
-                        latest_handle = Some(tokio::spawn(async move {
-                            perform_translation(
-                                TranslationJob {
-                                    text,
-                                    source_lang,
-                                    target_lang,
-                                    provider_name: provider,
-                                    request_id: req_id,
-                                },
-                                config_task,
-                                cache_task,
-                                state_task,
-                            )
-                            .await;
-                        }));
+                        active_translation_abort = Some(spawn_translation_task(
+                            TranslationJob {
+                                text,
+                                source_lang,
+                                target_lang,
+                                provider_name: provider,
+                                request_id: req_id,
+                            },
+                            &config,
+                            &cache,
+                            &state,
+                        ));
                     }
                     GuiCommand::TestProvider { provider_name, provider_config } => {
                         println!("[Yanxi] 连通性测试: [{}]", provider_name);
@@ -419,7 +399,11 @@ pub(crate) async fn perform_translation(
     };
 
     let translator = create_translator(provider_cfg);
-    let outcome = translator.translate(&req).await;
+    let outcome = translator
+        .translate_stream(&req, |delta| {
+            append_streaming_delta(&state, request_id, &text, &provider_name, delta);
+        })
+        .await;
 
     if !is_latest(&state, request_id) {
         println!("[Yanxi] 丢弃过期翻译结果 (请求 #{request_id})");
@@ -427,7 +411,7 @@ pub(crate) async fn perform_translation(
     }
 
     match outcome {
-        Ok(res) if res.is_success() => {
+        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
             println!(
                 "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
                 res.latency_ms, res.translated_text
@@ -463,6 +447,54 @@ pub(crate) async fn perform_translation(
                     message: e.to_string(),
                 },
             );
+        }
+    }
+}
+
+fn spawn_translation_task(
+    job: TranslationJob,
+    config: &AppConfig,
+    cache: &SQLiteCache,
+    state: &Arc<Mutex<SharedPopupState>>,
+) -> tokio::task::AbortHandle {
+    if let Ok(mut lock) = state.lock() {
+        lock.request_seq = job.request_id;
+        lock.request_repaint();
+    }
+    let state_task = Arc::clone(state);
+    let cache_task = cache.clone();
+    let config_task = config.clone();
+    tokio::spawn(async move {
+        perform_translation(job, config_task, cache_task, state_task).await;
+    })
+    .abort_handle()
+}
+
+fn append_streaming_delta(
+    state: &Arc<Mutex<SharedPopupState>>,
+    request_id: u64,
+    original_text: &str,
+    provider: &str,
+    delta: &str,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Ok(mut lock) = state.lock() {
+        if lock.request_seq == request_id {
+            match &mut lock.status {
+                TranslationStatus::Streaming { partial_text, .. } => {
+                    partial_text.push_str(delta);
+                }
+                _ => {
+                    lock.status = TranslationStatus::Streaming {
+                        original_text: original_text.to_owned(),
+                        partial_text: delta.to_owned(),
+                        provider: provider.to_owned(),
+                    };
+                }
+            }
+            lock.request_repaint();
         }
     }
 }

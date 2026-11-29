@@ -22,6 +22,20 @@ impl AnyTranslator {
         }
     }
 
+    pub async fn translate_stream<F>(
+        &self,
+        req: &TranslationRequest,
+        on_delta: F,
+    ) -> Result<TranslationResult, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnMut(&str) + Send,
+    {
+        match self {
+            Self::Microsoft(t) => t.translate(req).await,
+            Self::OpenAICompatible(t) => t.translate_stream(req, on_delta).await,
+        }
+    }
+
     pub async fn test_connection(&self) -> (bool, String) {
         match self {
             Self::Microsoft(t) => t.test_connection().await,

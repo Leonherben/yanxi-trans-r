@@ -204,6 +204,13 @@ pub(crate) fn render_settings_view(
                         );
                     });
 
+                    if lock.settings_provider != "microsoft" {
+                        ui.horizontal(|ui| {
+                            setting_label(ui, "流式");
+                            ui.checkbox(&mut lock.settings_stream, "启用流式输出 (SSE)");
+                        });
+                    }
+
                     ui.add_space(6.0);
 
                     // 底部操作按钮
@@ -234,6 +241,7 @@ pub(crate) fn render_settings_view(
                                 model: lock.settings_model.clone(),
                                 timeout_seconds: 10.0,
                                 system_prompt: "You are a professional translator.".into(),
+                                stream: lock.settings_stream,
                             };
                             lock.test_feedback = Some((true, "正在连接测试中...".into()));
                             if let Some(ref tx) = lock.tx_command {
@@ -268,6 +276,7 @@ pub(crate) fn render_settings_view(
                                 p_cfg.api_key = lock.settings_api_key.clone();
                                 p_cfg.base_url = lock.settings_base_url.clone();
                                 p_cfg.model = lock.settings_model.clone();
+                                p_cfg.stream = lock.settings_stream;
                                 config.providers.insert(p_name, p_cfg);
 
                                 // 同步更新快捷键配置

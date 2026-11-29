@@ -19,6 +19,11 @@ pub enum TranslationStatus {
     Loading {
         original_text: String,
     },
+    Streaming {
+        original_text: String,
+        partial_text: String,
+        provider: String,
+    },
     Success(TranslationResult),
     Error {
         original_text: String,
@@ -84,6 +89,7 @@ pub struct SharedPopupState {
     pub settings_api_key: String,
     pub settings_base_url: String,
     pub settings_model: String,
+    pub settings_stream: bool,
     pub settings_hotkey: String,
     pub test_feedback: Option<(bool, String)>,
     /// Set by the hotkey registration callback, independently of config saving.
@@ -170,6 +176,7 @@ impl SharedPopupState {
             settings_api_key: p_cfg.api_key,
             settings_base_url: p_cfg.base_url,
             settings_model: p_cfg.model,
+            settings_stream: p_cfg.stream,
             settings_hotkey: config.selection.hotkey.clone(),
             test_feedback: None,
             hotkey_feedback: None,
@@ -458,10 +465,12 @@ impl SharedPopupState {
             self.settings_api_key = cfg.api_key.clone();
             self.settings_base_url = cfg.base_url.clone();
             self.settings_model = cfg.model.clone();
+            self.settings_stream = cfg.stream;
         } else {
             self.settings_api_key.clear();
             self.settings_base_url.clear();
             self.settings_model.clear();
+            self.settings_stream = true;
         }
         self.settings_hotkey = config.selection.hotkey.clone();
         self.test_feedback = None;
