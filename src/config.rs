@@ -98,6 +98,17 @@ impl SelectionConfig {
     }
 }
 
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UIConfig {
     #[serde(default = "default_splitter_ratio")]
@@ -110,10 +121,24 @@ pub struct UIConfig {
     pub pinned_pos: Option<(f32, f32)>,
     #[serde(default)]
     pub pinned_size: Option<(f32, f32)>,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
 }
 
 fn default_splitter_ratio() -> f32 {
     0.33
+}
+
+fn default_font_size() -> f32 {
+    16.0
+}
+
+impl UIConfig {
+    pub fn effective_font_size(&self) -> f32 {
+        self.font_size.clamp(12.0, 20.0)
+    }
 }
 
 impl Default for UIConfig {
@@ -124,12 +149,16 @@ impl Default for UIConfig {
             pinned: false,
             pinned_pos: None,
             pinned_size: None,
+            theme: ThemeMode::default(),
+            font_size: default_font_size(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub schema_version: u32,
     pub active_provider: String,
     #[serde(default = "default_source_lang")]
     pub source_lang: String,
@@ -138,6 +167,8 @@ pub struct AppConfig {
     pub selection: SelectionConfig,
     #[serde(default)]
     pub ui: UIConfig,
+    #[serde(default)]
+    pub fallback_provider: Option<String>,
 }
 
 fn default_source_lang() -> String {
@@ -226,12 +257,14 @@ impl Default for AppConfig {
         );
 
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
             active_provider: "microsoft".into(),
             source_lang: "auto".into(),
             target_lang: "zh-CN".into(),
             providers,
             selection: SelectionConfig::default(),
             ui: UIConfig::default(),
+            fallback_provider: None,
         }
     }
 }
@@ -245,23 +278,55 @@ impl AppConfig {
         dir.join("config.json")
     }
 
+    pub fn parse_and_migrate(content: &str) -> Result<(Self, bool), serde_json::Error> {
+        let raw: serde_json::Value = serde_json::from_str(content)?;
+        let mut config: Self = serde_json::from_value(raw.clone())?;
+        let mut needs_save = false;
+
+        if config.schema_version < CONFIG_SCHEMA_VERSION {
+            needs_save = true;
+            let has_explicit_mode = raw
+                .get("selection")
+                .and_then(|s| s.get("mode"))
+                .is_some_and(|v| !v.is_null());
+            let resolved_mode = if has_explicit_mode {
+                config.selection.mode
+            } else if !config.selection.auto_popup_on_selection {
+                SelectionMode::Manual
+            } else if !config.selection.auto_popup_only_when_visible {
+                SelectionMode::Automatic
+            } else {
+                SelectionMode::Companion
+            };
+            config.selection.set_mode(resolved_mode);
+            config.ui.font_size = config.ui.effective_font_size();
+            config.schema_version = CONFIG_SCHEMA_VERSION;
+        } else {
+            let clamped = config.ui.effective_font_size();
+            if (clamped - config.ui.font_size).abs() > f32::EPSILON {
+                config.ui.font_size = clamped;
+                needs_save = true;
+            }
+        }
+
+        let default_cfg = Self::default();
+        for (k, v) in default_cfg.providers {
+            if let std::collections::hash_map::Entry::Vacant(entry) = config.providers.entry(k) {
+                entry.insert(v);
+                needs_save = true;
+            }
+        }
+
+        Ok((config, needs_save))
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if path.exists() {
             if let Ok(content) = fs::read_to_string(&path) {
-                match serde_json::from_str::<Self>(&content) {
-                    Ok(mut config) => {
-                        let default_cfg = Self::default();
-                        let mut modified = false;
-                        for (k, v) in default_cfg.providers {
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                config.providers.entry(k)
-                            {
-                                entry.insert(v);
-                                modified = true;
-                            }
-                        }
-                        if modified {
+                match Self::parse_and_migrate(&content) {
+                    Ok((config, needs_save)) => {
+                        if needs_save {
                             let _ = config.save();
                         }
                         return config;
@@ -385,5 +450,67 @@ mod ui_compatibility_tests {
         });
         let parsed: ProviderConfig = serde_json::from_value(legacy_json).unwrap();
         assert!(parsed.stream);
+    }
+
+    #[test]
+    fn migrates_v0_config_infers_mode_from_legacy_booleans_and_clamps_font_size() {
+        let cases = [
+            (false, false, SelectionMode::Manual),
+            (true, false, SelectionMode::Automatic),
+            (true, true, SelectionMode::Companion),
+        ];
+        for (auto_popup, only_visible, expected_mode) in cases {
+            let legacy = serde_json::json!({
+                "active_provider": "microsoft",
+                "target_lang": "zh-CN",
+                "providers": AppConfig::default().providers,
+                "selection": {
+                    "enable_x11_primary": true,
+                    "auto_popup_on_selection": auto_popup,
+                    "auto_popup_only_when_visible": only_visible,
+                    "hotkey": "alt+q",
+                    "debounce_ms": 150
+                },
+                "ui": {
+                    "splitter_ratio": 0.4,
+                    "font_size": 30.0
+                }
+            });
+            let raw = serde_json::to_string(&legacy).unwrap();
+            let (migrated, needs_save) = AppConfig::parse_and_migrate(&raw).unwrap();
+            assert!(needs_save);
+            assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+            assert_eq!(migrated.selection.get_mode(), expected_mode);
+            assert_eq!(migrated.ui.theme, ThemeMode::System);
+            assert_eq!(migrated.ui.font_size, 20.0);
+            assert!(migrated.fallback_provider.is_none());
+        }
+
+        let small = serde_json::json!({
+            "active_provider": "microsoft",
+            "target_lang": "zh-CN",
+            "providers": AppConfig::default().providers,
+            "selection": {
+                "enable_x11_primary": true,
+                "auto_popup_on_selection": true,
+                "debounce_ms": 150
+            },
+            "ui": { "font_size": 6.0 }
+        });
+        let (migrated_small, _) =
+            AppConfig::parse_and_migrate(&serde_json::to_string(&small).unwrap()).unwrap();
+        assert_eq!(migrated_small.ui.font_size, 12.0);
+    }
+
+    #[test]
+    fn v1_config_loads_idempotently_without_dirty_save() {
+        let cfg = AppConfig::default();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let (parsed, needs_save) = AppConfig::parse_and_migrate(&json).unwrap();
+        assert!(!needs_save);
+        assert_eq!(parsed.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(parsed.ui.font_size, 16.0);
+        assert_eq!(parsed.ui.theme, ThemeMode::System);
+        assert!(parsed.fallback_provider.is_none());
     }
 }

@@ -2,6 +2,8 @@
 pub mod linux_x11;
 #[cfg(target_os = "linux")]
 pub use linux_x11::LinuxX11SelectionListener;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 pub mod hotkey;
 pub use hotkey::start_global_hotkey_listener;
 
@@ -90,6 +92,13 @@ pub fn validate_selection_text(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionFetchResult {
+    Text(String),
+    Empty,
+    MissingWaylandTool,
+}
+
 /// 只读取当前平台选区；Linux 仅读 PRIMARY，Windows 优先 UIA 并在必要时安全回退剪贴板。
 pub fn get_current_selection() -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -103,6 +112,44 @@ pub fn get_current_selection() -> Option<String> {
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
+    }
+}
+
+/// 跨平台选区读取（Linux 在 Wayland 会话下当 X11 PRIMARY 为空时回退 wl-paste --primary）。
+pub fn read_primary_selection() -> SelectionFetchResult {
+    #[cfg(target_os = "linux")]
+    {
+        wayland::read_primary_selection()
+    }
+    #[cfg(windows)]
+    {
+        match windows::get_current_selection() {
+            Some(text) if !text.trim().is_empty() => SelectionFetchResult::Text(text),
+            _ => SelectionFetchResult::Empty,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        SelectionFetchResult::Empty
+    }
+}
+
+/// 跨平台剪贴板读取（Linux 在 Wayland 会话下回退 wl-paste）。
+pub fn read_clipboard_text() -> SelectionFetchResult {
+    #[cfg(target_os = "linux")]
+    {
+        wayland::read_clipboard_text()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                if !text.trim().is_empty() {
+                    return SelectionFetchResult::Text(text);
+                }
+            }
+        }
+        SelectionFetchResult::Empty
     }
 }
 

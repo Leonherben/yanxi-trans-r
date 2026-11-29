@@ -1,5 +1,6 @@
 mod controller;
 pub mod fonts;
+mod ipc;
 mod platform;
 pub mod popup;
 pub mod state;
@@ -10,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use crate::cache::SQLiteCache;
 use crate::config::AppConfig;
 use crate::selection::{SelectionEvent, create_selection_listener, start_global_hotkey_listener};
-use crate::single_instance::{InstanceCheck, SingleInstance};
+use crate::single_instance::{InstanceCheck, IpcCommand, SingleInstance};
 use controller::{apply_hotkey_selection, handle_worker_events};
+pub use ipc::{CliAction, StartupOptions, help_text, parse_cli_args};
+use ipc::{apply_cold_start_options, handle_ipc_command, prefetch_for_cold_start};
 use platform::{ScreenMetrics, WindowMoveRequest};
 pub use platform::{default_window_size, default_window_size_for_dpi};
 use popup::PopupApp;
@@ -23,11 +26,22 @@ pub fn load_app_icon() -> Option<Arc<eframe::egui::IconData>> {
 }
 
 pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_gui_with_options(StartupOptions::default())
+}
+
+pub fn run_gui_with_options(
+    mut options: StartupOptions,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(windows)]
     platform::win32_window::enable_dpi_awareness_win32();
 
-    // 1. 单实例进程保护 (Single Instance Lock)
-    let instance_check = match SingleInstance::check("yanxi") {
+    // 1. 单实例进程保护与多指令 IPC 转发
+    let ipc_to_send = match options.initial_ipc_command {
+        Some(cmd) => Some(cmd),
+        None if options.start_hidden_override == Some(true) => None,
+        None => Some(IpcCommand::Activate),
+    };
+    let instance_check = match SingleInstance::check_or_send("yanxi", ipc_to_send) {
         Ok(check) => check,
         Err(e) => {
             eprintln!("[Yanxi] ⚠️ 进程锁初始化提示: {e}");
@@ -38,15 +52,22 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut single_instance = match instance_check {
         InstanceCheck::Primary(inst) => inst,
         InstanceCheck::AlreadyRunning => {
-            println!("[Yanxi] ⚡ 已存在正在运行的言蹊翻译实例，已发送指令唤醒现有悬浮窗。");
+            if ipc_to_send.is_none() {
+                println!("[Yanxi] ⚡ 已存在正在运行的言蹊翻译实例，保持后台静默运行。");
+            } else {
+                println!("[Yanxi] ⚡ 已存在正在运行的言蹊翻译实例，已发送 IPC 指令。");
+            }
             return Ok(());
         }
     };
 
+    // 冷启动取词必须在创建任何 GUI 窗口之前完成，防止新建浮窗抢焦点导致目标应用释放选区。
+    let cold_fetch = prefetch_for_cold_start(&mut options);
+
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         eprintln!(
-            "[Yanxi] 提示：检测到 Wayland 会话；当前选区监听、全局热键与窗口定位依赖 X11/XWayland，如遇异常可通过 WINIT_UNIX_BACKEND=x11 运行。"
+            "[Yanxi] 提示：检测到 Wayland 会话；实时划词监听与窗口定位仍依赖 X11/XWayland，也可绑定 `yanxi --translate-selection` 或 `--toggle` 触发。"
         );
     }
 
@@ -62,51 +83,26 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         let mut lock = state.lock().unwrap();
         lock.tx_command = Some(tx_cmd.clone());
+        apply_cold_start_options(&mut lock, &options, cold_fetch);
     }
 
     // 3. 启动划词监听器 (X11 XFixes)
     let listener = create_selection_listener(config.selection.debounce_ms, 1, 3000);
     listener.start(tx_sel)?;
 
-    // 4. 注册单实例唤醒监听
-    let state_ipc = Arc::clone(&state);
-    single_instance.listen_activations(move || {
-        println!("[Yanxi] 🔔 收到外部进程激活唤醒指令");
-        let (x11_win, win32_hwnd, is_pinned, ctx) = match state_ipc.lock() {
-            Ok(mut lock) => {
-                lock.mark_shown(std::time::Instant::now());
-                lock.should_update_pos = true;
-                lock.pending_win32_show = Some(true);
-                (
-                    lock.x11_window,
-                    lock.win32_hwnd,
-                    lock.is_pinned,
-                    lock.ctx.clone(),
-                )
-            }
-            Err(_) => return,
-        };
-        #[cfg(target_os = "linux")]
-        if !is_pinned {
-            if let Some(win) = x11_win {
-                platform::x11_window::raise_window_x11(win);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(hwnd) = win32_hwnd {
-            platform::win32_window::wake_win32_window(hwnd);
-        }
-        let _ = (x11_win, win32_hwnd, is_pinned);
-        if let Some(ctx) = ctx {
-            ctx.request_repaint();
-        }
-    });
-
-    // 5. 构建 Tokio 运行时（托盘与后台异步任务共享）
+    // 4. 构建 Tokio 运行时（托盘、IPC 异步抓词与后台翻译共享）
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let rt_handle = rt.handle().clone();
+
+    // 5. 注册多指令单实例 IPC 监听
+    let state_ipc = Arc::clone(&state);
+    let rt_ipc = rt_handle.clone();
+    single_instance.listen_commands(move |cmd| {
+        println!("[Yanxi] 🔔 收到外部进程 IPC 指令: {cmd:?}");
+        handle_ipc_command(cmd, &state_ipc, &rt_ipc);
+    });
 
     let tray_handle = build_system_tray(&rt_handle, &state, &config);
 
@@ -467,7 +463,7 @@ fn build_system_tray(
     )
 }
 
-fn show_or_toggle_from_tray(
+pub(super) fn show_or_toggle_from_tray(
     state: &Arc<Mutex<SharedPopupState>>,
     toggle_if_visible: bool,
     on_show: impl FnOnce(&mut SharedPopupState),
