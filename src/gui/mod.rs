@@ -16,6 +16,21 @@ use crate::translator::create_translator;
 use popup::PopupApp;
 use state::{GuiCommand, SharedPopupState, TranslationStatus};
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowMoveRequest<H> {
+    pub handle: H,
+    pub pos: (f32, f32),
+    pub size: (f32, f32),
+}
+
+pub(crate) struct TranslationJob {
+    pub text: String,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub provider_name: String,
+    pub request_id: u64,
+}
+
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
@@ -610,7 +625,7 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                 let snapshot = if let Ok(mut lock) = state_hotkey.lock() {
                     apply_hotkey_selection(&mut lock, selection.as_deref());
-                    let mut x11_move: Option<(u32, (f32, f32), (f32, f32))> = None;
+                    let mut x11_move: Option<WindowMoveRequest<u32>> = None;
                     let mut x11_raise: Option<u32> = None;
                     if lock.is_visible && !lock.is_pinned {
                         #[cfg(target_os = "linux")]
@@ -631,7 +646,11 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         );
                                         lock.window_pos = Some(target_pos);
                                         if let Some(win) = lock.x11_window {
-                                            x11_move = Some((win, target_pos, (win_w, win_h)));
+                                            x11_move = Some(WindowMoveRequest {
+                                                handle: win,
+                                                pos: target_pos,
+                                                size: (win_w, win_h),
+                                            });
                                         }
                                     }
                                 }
@@ -674,13 +693,13 @@ pub fn run_gui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if let Some((is_visible, win32_hwnd, x11_move, x11_raise, ctx)) = snapshot {
                     #[cfg(target_os = "linux")]
                     {
-                        if let Some((win, pos, size)) = x11_move {
+                        if let Some(req) = x11_move {
                             move_resize_x11(
-                                win,
-                                pos.0 as i32,
-                                pos.1 as i32,
-                                size.0 as u32,
-                                size.1 as u32,
+                                req.handle,
+                                req.pos.0 as i32,
+                                req.pos.1 as i32,
+                                req.size.0 as u32,
+                                req.size.1 as u32,
                             );
                         }
                         if let Some(win) = x11_raise {
@@ -1277,14 +1296,16 @@ async fn handle_worker_events(
                         let config_task = config.clone();
                         latest_handle = Some(tokio::spawn(async move {
                             perform_translation(
-                                text,
-                                source_lang,
-                                target_lang,
-                                provider_name,
+                                TranslationJob {
+                                    text,
+                                    source_lang,
+                                    target_lang,
+                                    provider_name,
+                                    request_id: req_id,
+                                },
                                 config_task,
                                 cache_task,
                                 state_task,
-                                req_id,
                             )
                             .await;
                         }));
@@ -1369,14 +1390,16 @@ async fn handle_worker_events(
                         let config_task = config.clone();
                         latest_handle = Some(tokio::spawn(async move {
                             perform_translation(
-                                text,
-                                source_lang,
-                                target_lang,
-                                provider,
+                                TranslationJob {
+                                    text,
+                                    source_lang,
+                                    target_lang,
+                                    provider_name: provider,
+                                    request_id: req_id,
+                                },
                                 config_task,
                                 cache_task,
                                 state_task,
-                                req_id,
                             )
                             .await;
                         }));
@@ -1418,15 +1441,18 @@ async fn handle_worker_events(
 }
 
 async fn perform_translation(
-    text: String,
-    source_lang: String,
-    target_lang: String,
-    provider_name: String,
+    job: TranslationJob,
     config: AppConfig,
     cache: SQLiteCache,
     state: Arc<Mutex<SharedPopupState>>,
-    request_id: u64,
 ) {
+    let TranslationJob {
+        text,
+        source_lang,
+        target_lang,
+        provider_name,
+        request_id,
+    } = job;
     let effective_target = if (source_lang == "auto" || source_lang == "zh-CN")
         && target_lang == "zh-CN"
         && text.chars().any(|c| ('\u{4e00}'..='\u{9fa5}').contains(&c))

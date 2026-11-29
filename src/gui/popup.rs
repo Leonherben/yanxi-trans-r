@@ -2,6 +2,7 @@ use eframe::egui;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::WindowMoveRequest;
 use super::state::{GuiCommand, SharedPopupState, TranslationStatus};
 use crate::config::{AppConfig, ProviderConfig, SelectionMode};
 use crate::tts::{Accent, has_english_text};
@@ -70,7 +71,7 @@ impl eframe::App for PopupApp {
 struct PostRenderOps {
     close_viewport: bool,
     win32_topmost: Option<(isize, bool)>,
-    win32_move: Option<(isize, (f32, f32), (f32, f32))>,
+    win32_move: Option<WindowMoveRequest<isize>>,
     win32_show: Option<(isize, bool, bool)>,
     win32_ensure_borderless: Option<isize>,
 }
@@ -88,13 +89,13 @@ fn execute_post_render_ops(ctx: &egui::Context, ops: PostRenderOps) {
         if let Some((hwnd, always_on_top)) = ops.win32_topmost {
             crate::gui::set_always_on_top_win32(hwnd, always_on_top);
         }
-        if let Some((hwnd, pos, size)) = ops.win32_move {
+        if let Some(req) = ops.win32_move {
             crate::gui::move_resize_win32(
-                hwnd,
-                pos.0.round() as i32,
-                pos.1.round() as i32,
-                size.0.round() as i32,
-                size.1.round() as i32,
+                req.handle,
+                req.pos.0.round() as i32,
+                req.pos.1.round() as i32,
+                req.size.0.round() as i32,
+                req.size.1.round() as i32,
             );
         }
         if let Some((hwnd, always_on_top, activate)) = ops.win32_show {
@@ -115,7 +116,11 @@ fn queue_or_apply_geometry(
     size: (f32, f32),
 ) {
     if let Some(hwnd) = state.win32_hwnd {
-        ops.win32_move = Some((hwnd, pos, size));
+        ops.win32_move = Some(WindowMoveRequest {
+            handle: hwnd,
+            pos,
+            size,
+        });
     } else {
         crate::gui::apply_window_geometry(ctx, state.x11_window, None, pos, size);
     }
@@ -419,7 +424,7 @@ impl PopupApp {
                         let ppp = ui.ctx().pixels_per_point();
                         {
                             let (mut cur_x, mut cur_y) =
-                                lock.window_pos.unwrap_or_else(|| current_window_position(&lock));
+                                lock.window_pos.unwrap_or_else(|| current_window_position(lock));
                             let (mut cur_w, mut cur_h) = lock.window_size;
                             let min_w = 380.0 * ppp;
                             let min_h = 220.0 * ppp;
@@ -481,7 +486,7 @@ impl PopupApp {
                     if lock.is_pinned {
                         self.config.ui.pinned_pos = lock.window_pos;
                         self.config.ui.pinned_size = Some(lock.window_size);
-                        persist_ui_config(&lock, &self.config);
+                        persist_ui_config(lock, &self.config);
                     }
                     self.active_resize = None;
                 }
@@ -539,7 +544,7 @@ impl PopupApp {
 
                     if ui.input(|i| i.pointer.primary_pressed()) {
                         if lock.window_pos.is_none() {
-                            lock.window_pos = Some(current_window_position(&lock));
+                            lock.window_pos = Some(current_window_position(lock));
                         }
                         self.active_resize = Some(dir);
                     }
@@ -587,7 +592,7 @@ impl PopupApp {
                                     self.config.source_lang = source_lang.clone();
                                     self.config.target_lang = target_lang.clone();
                                     let _ = self.config.save();
-                                    sync_worker_config(&lock, &self.config);
+                                    sync_worker_config(lock, &self.config);
                                 }
                                 if language_selector(ui, "target", &mut target_lang, false).changed() {
                                     trigger_retranslate = true;
@@ -629,7 +634,7 @@ impl PopupApp {
                                         self.config.ui.pinned = lock.is_pinned;
                                         self.config.ui.pinned_pos = lock.window_pos;
                                         self.config.ui.pinned_size = Some(lock.window_size);
-                                        persist_ui_config(&lock, &self.config);
+                                        persist_ui_config(lock, &self.config);
                                     }
                                     // Only the gap between language controls and tools drags.
                                     let remaining_w = ui.available_width();
@@ -639,7 +644,7 @@ impl PopupApp {
                                         );
                                         record_control(ui, "drag", rect);
                                         if response.drag_started() || (response.dragged() && self.drag_anchor.is_none()) {
-                                            let start_win = current_window_position(&lock);
+                                            let start_win = current_window_position(lock);
                                             lock.window_pos = Some(start_win);
                                             if let Some(start_cursor) = crate::gui::cursor_pos_screen() {
                                                 self.drag_anchor = Some((start_cursor, start_win));
@@ -655,7 +660,7 @@ impl PopupApp {
                                             } else {
                                                 let delta = ui.input(|i| i.pointer.delta()) * ui.ctx().pixels_per_point();
                                                 (delta.length_sq() > 0.0).then(|| {
-                                                    let (x, y) = lock.window_pos.unwrap_or_else(|| current_window_position(&lock));
+                                                    let (x, y) = lock.window_pos.unwrap_or_else(|| current_window_position(lock));
                                                     ((x + delta.x).round(), (y + delta.y).round())
                                                 })
                                             };
@@ -674,7 +679,7 @@ impl PopupApp {
                                         {
                                             self.config.ui.pinned_pos = lock.window_pos;
                                             self.config.ui.pinned_size = Some(lock.window_size);
-                                            persist_ui_config(&lock, &self.config);
+                                            persist_ui_config(lock, &self.config);
                                         }
                                     }
                                 });
@@ -694,13 +699,13 @@ impl PopupApp {
                     lock.source_lang = source_lang.clone();
                     self.config.source_lang = source_lang;
                     let _ = self.config.save();
-                    sync_worker_config(&lock, &self.config);
+                    sync_worker_config(lock, &self.config);
                 }
                 if target_lang != lock.target_lang {
                     lock.target_lang = target_lang.clone();
                     self.config.target_lang = target_lang;
                     let _ = self.config.save();
-                    sync_worker_config(&lock, &self.config);
+                    sync_worker_config(lock, &self.config);
                 }
 
                 // ==================== 2. 设置面板视图 (Settings View) ====================
@@ -763,7 +768,7 @@ impl PopupApp {
                                     lock.active_provider = cur_sel_p.clone();
                                     self.config.active_provider = cur_sel_p.clone();
                                     let _ = self.config.save();
-                                    sync_worker_config(&lock, &self.config);
+                                    sync_worker_config(lock, &self.config);
                                     let text = lock.edit_text.clone();
                                     if !text.trim().is_empty() {
                                         lock.trigger_translate(&text);
@@ -817,7 +822,7 @@ impl PopupApp {
                                     lock.selection_mode = mode;
                                     self.config.selection.set_mode(mode);
                                     let _ = self.config.save();
-                                    sync_worker_config(&lock, &self.config);
+                                    sync_worker_config(lock, &self.config);
                                 }
                             });
 
