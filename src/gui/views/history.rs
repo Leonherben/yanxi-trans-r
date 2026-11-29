@@ -2,9 +2,13 @@ use eframe::egui;
 
 use crate::cache::HistoryEntry;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
-use crate::gui::views::{Icon, paint_icon, provider_badge, text_button, theme};
+use crate::gui::views::{Icon, paint_icon, provider_badge, text_button, theme::ThemePalette};
 
-pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState) {
+pub(crate) fn render_history_view(
+    ui: &mut egui::Ui,
+    lock: &mut SharedPopupState,
+    palette: &ThemePalette,
+) {
     egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 12,
@@ -14,25 +18,25 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
         })
         .show(ui, |ui| {
             let widgets = &mut ui.style_mut().visuals.widgets;
-            widgets.inactive.weak_bg_fill = theme::FILL;
+            widgets.inactive.weak_bg_fill = palette.fill;
             widgets.inactive.bg_stroke = egui::Stroke::NONE;
-            widgets.hovered.weak_bg_fill = theme::LINE;
+            widgets.hovered.weak_bg_fill = palette.line;
             widgets.hovered.bg_stroke = egui::Stroke::NONE;
-            widgets.active.weak_bg_fill = theme::LINE;
+            widgets.active.weak_bg_fill = palette.line;
             widgets.active.bg_stroke = egui::Stroke::NONE;
-            ui.style_mut().visuals.extreme_bg_color = theme::FILL;
+            ui.style_mut().visuals.extreme_bg_color = palette.fill;
             ui.spacing_mut().item_spacing.y = 6.0;
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if filter_pill(ui, "全部", !lock.history_only_favorites).clicked()
+                if filter_pill(ui, "全部", !lock.history_only_favorites, palette).clicked()
                     && lock.history_only_favorites
                 {
                     lock.history_only_favorites = false;
                     lock.confirm_clear_history = false;
                     lock.request_history_load();
                 }
-                if filter_pill(ui, "收藏", lock.history_only_favorites).clicked()
+                if filter_pill(ui, "收藏", lock.history_only_favorites, palette).clicked()
                     && !lock.history_only_favorites
                 {
                     lock.history_only_favorites = true;
@@ -42,15 +46,15 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if text_button(ui, "返回", false).clicked() {
+                    if text_button(ui, "返回", false, palette).clicked() {
                         lock.active_view = ActiveView::Translator;
                         lock.confirm_clear_history = false;
                     }
                     if lock.confirm_clear_history {
-                        if text_button(ui, "取消", false).clicked() {
+                        if text_button(ui, "取消", false, palette).clicked() {
                             lock.confirm_clear_history = false;
                         }
-                        if text_button(ui, "确认清空非收藏", true).clicked() {
+                        if text_button(ui, "确认清空非收藏", true, palette).clicked() {
                             lock.confirm_clear_history = false;
                             if let Some(ref tx) = lock.tx_command {
                                 let _ = tx.send(GuiCommand::ClearHistory {
@@ -58,7 +62,7 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
                                 });
                             }
                         }
-                    } else if text_button(ui, "清空", false)
+                    } else if text_button(ui, "清空", false, palette)
                         .on_hover_text("清空未收藏的历史记录")
                         .clicked()
                     {
@@ -70,7 +74,7 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
             let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut lock.history_query)
                     .hint_text("搜索历史原文或译文…")
-                    .font(egui::FontId::proportional(theme::FS_ACTION))
+                    .font(egui::FontId::proportional(palette.fs_action))
                     .desired_width(f32::INFINITY),
             );
             if search_resp.changed() {
@@ -101,15 +105,15 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
                         };
                         ui.label(
                             egui::RichText::new(empty_msg)
-                                .size(theme::FS_ACTION)
-                                .color(theme::FAINT),
+                                .size(palette.fs_action)
+                                .color(palette.faint),
                         );
                         return;
                     }
 
                     for entry in &entries {
                         let row_resp = egui::Frame::new()
-                            .fill(theme::FILL)
+                            .fill(palette.fill)
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
@@ -118,10 +122,12 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
-                                            if text_button(ui, "删除", false).clicked() {
+                                            if text_button(ui, "删除", false, palette).clicked() {
                                                 delete_key = Some(entry.hash_key.clone());
                                             }
-                                            if row_star_button(ui, entry.is_favorite).clicked() {
+                                            if row_star_button(ui, entry.is_favorite, palette)
+                                                .clicked()
+                                            {
                                                 toggle_fav_key = Some(entry.hash_key.clone());
                                             }
 
@@ -143,8 +149,8 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(orig)
-                                                                    .size(theme::FS_ACTION)
-                                                                    .color(theme::INK),
+                                                                    .size(palette.fs_action)
+                                                                    .color(palette.ink),
                                                             )
                                                             .truncate(),
                                                         );
@@ -157,7 +163,7 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
                                                                     provider_badge(&entry.provider)
                                                                 ))
                                                                 .size(10.5)
-                                                                .color(theme::SUB),
+                                                                .color(palette.sub),
                                                             )
                                                             .truncate(),
                                                         );
@@ -194,11 +200,16 @@ pub(crate) fn render_history_view(ui: &mut egui::Ui, lock: &mut SharedPopupState
         });
 }
 
-fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let color = if active { theme::ACTIVE } else { theme::SUB };
+fn filter_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    palette: &ThemePalette,
+) -> egui::Response {
+    let color = if active { palette.active } else { palette.sub };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
-        egui::FontId::proportional(theme::FS_ACTION),
+        egui::FontId::proportional(palette.fs_action),
         color,
     );
     let (rect, resp) =
@@ -206,9 +217,9 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     crate::gui::views::record_control(ui, label, rect);
     if ui.is_rect_visible(rect) {
         if active {
-            ui.painter().rect_filled(rect, 6.0, theme::ACTIVE_FILL);
+            ui.painter().rect_filled(rect, 6.0, palette.active_fill);
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 6.0, theme::FILL);
+            ui.painter().rect_filled(rect, 6.0, palette.fill);
         }
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, color);
@@ -216,20 +227,20 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     resp
 }
 
-fn row_star_button(ui: &mut egui::Ui, is_favorite: bool) -> egui::Response {
+fn row_star_button(ui: &mut egui::Ui, is_favorite: bool, palette: &ThemePalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         if is_favorite {
-            ui.painter().rect_filled(rect, 5.0, theme::ACTIVE_FILL);
+            ui.painter().rect_filled(rect, 5.0, palette.active_fill);
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 5.0, theme::LINE);
+            ui.painter().rect_filled(rect, 5.0, palette.line);
         }
         let color = if is_favorite {
-            theme::ACTIVE
+            palette.active
         } else if resp.hovered() {
-            theme::INK
+            palette.ink
         } else {
-            theme::SUB
+            palette.sub
         };
         paint_icon(
             ui.painter(),

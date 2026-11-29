@@ -1,5 +1,5 @@
 use crate::cache::HistoryEntry;
-use crate::config::{AppConfig, ProviderConfig, SelectionMode};
+use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
 use crate::models::TranslationResult;
 use crate::tts::Accent;
 use std::time::{Duration, Instant};
@@ -97,9 +97,14 @@ pub struct SharedPopupState {
     pub settings_hotkey: String,
     pub settings_autostart: bool,
     pub autostart_feedback: Option<(bool, String)>,
+    pub settings_theme: ThemeMode,
+    pub settings_font_size: f32,
+    pub settings_fallback_to_microsoft: bool,
     pub test_feedback: Option<(bool, String)>,
     /// Set by the hotkey registration callback, independently of config saving.
     pub hotkey_feedback: Option<(bool, String)>,
+    /// Transient notice shown when the active engine failed and auto-fallback succeeded.
+    pub fallback_notice: Option<String>,
 
     // 历史与收藏状态
     pub current_hash_key: Option<String>,
@@ -186,8 +191,12 @@ impl SharedPopupState {
             settings_hotkey: config.selection.hotkey.clone(),
             settings_autostart: false,
             autostart_feedback: None,
+            settings_theme: config.ui.theme,
+            settings_font_size: config.ui.effective_font_size(),
+            settings_fallback_to_microsoft: config.fallback_provider.as_deref() == Some("microsoft"),
             test_feedback: None,
             hotkey_feedback: None,
+            fallback_notice: None,
             current_hash_key: None,
             current_is_favorite: false,
             history_entries: Vec::new(),
@@ -215,6 +224,12 @@ impl SharedPopupState {
     }
 
     pub fn trigger_translate(&mut self, text: &str) {
+        let provider = self.active_provider.clone();
+        self.trigger_translate_with_provider(text, &provider);
+    }
+
+    pub fn trigger_translate_with_provider(&mut self, text: &str, provider: &str) {
+        self.fallback_notice = None;
         let trimmed = match crate::selection::validate_selection_text(text) {
             Ok(text) => text,
             Err(message) => {
@@ -239,7 +254,7 @@ impl SharedPopupState {
                 text: trimmed.to_string(),
                 source_lang: self.source_lang.clone(),
                 target_lang: self.target_lang.clone(),
-                provider: self.active_provider.clone(),
+                provider: provider.to_string(),
             });
         }
     }
@@ -425,6 +440,7 @@ impl SharedPopupState {
         });
         self.current_hash_key = Some(entry.hash_key.clone());
         self.current_is_favorite = entry.is_favorite;
+        self.fallback_notice = None;
         self.active_view = ActiveView::Translator;
         self.confirm_clear_history = false;
         self.request_repaint();
@@ -481,6 +497,9 @@ impl SharedPopupState {
             self.settings_stream = true;
         }
         self.settings_hotkey = config.selection.hotkey.clone();
+        self.settings_theme = config.ui.theme;
+        self.settings_font_size = config.ui.effective_font_size();
+        self.settings_fallback_to_microsoft = config.fallback_provider.as_deref() == Some("microsoft");
         self.autostart_feedback = None;
         self.test_feedback = None;
     }

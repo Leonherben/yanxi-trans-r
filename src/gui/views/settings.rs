@@ -1,9 +1,10 @@
 use eframe::egui;
 
-use crate::config::{AppConfig, ProviderConfig, SelectionMode};
+use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 use crate::gui::views::{
-    mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button, theme,
+    mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button,
+    theme::{ThemePalette, theme_mode_label},
 };
 
 pub(crate) fn render_settings_view(
@@ -11,6 +12,7 @@ pub(crate) fn render_settings_view(
     lock: &mut SharedPopupState,
     config: &mut AppConfig,
     show_key_plain: &mut bool,
+    palette: &ThemePalette,
 ) {
     let available_providers = lock.available_providers.clone();
 
@@ -28,36 +30,36 @@ pub(crate) fn render_settings_view(
                 .max_height(ui.available_height().max(0.0))
                 .show(ui, |ui| {
                     let widgets = &mut ui.style_mut().visuals.widgets;
-                    widgets.inactive.weak_bg_fill = theme::FILL;
+                    widgets.inactive.weak_bg_fill = palette.fill;
                     widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    widgets.hovered.weak_bg_fill = theme::LINE;
+                    widgets.hovered.weak_bg_fill = palette.line;
                     widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                    widgets.active.weak_bg_fill = theme::LINE;
+                    widgets.active.weak_bg_fill = palette.line;
                     widgets.active.bg_stroke = egui::Stroke::NONE;
-                    ui.style_mut().visuals.extreme_bg_color = theme::FILL;
+                    ui.style_mut().visuals.extreme_bg_color = palette.fill;
                     ui.spacing_mut().item_spacing.y = 6.0;
 
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("设置")
-                                .size(theme::FS_BODY)
+                                .size(palette.fs_body)
                                 .strong()
-                                .color(theme::INK),
+                                .color(palette.ink),
                         );
                         ui.add_space(14.0);
 
                         ui.label(
                             egui::RichText::new("翻译引擎")
-                                .size(theme::FS_ACTION)
-                                .color(theme::SUB),
+                                .size(palette.fs_action)
+                                .color(palette.sub),
                         );
                         let mut cur_sel_p = lock.settings_provider.clone();
                         egui::ComboBox::from_id_salt("settings_provider_dropdown")
                             .width(108.0)
                             .selected_text(
                                 egui::RichText::new(provider_badge(&cur_sel_p))
-                                    .size(theme::FS_ACTION)
-                                    .color(theme::INK),
+                                    .size(palette.fs_action)
+                                    .color(palette.ink),
                             )
                             .show_ui(ui, |ui| {
                                 for p in &available_providers {
@@ -84,7 +86,7 @@ pub(crate) fn render_settings_view(
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if text_button(ui, "返回", false).clicked() {
+                            if text_button(ui, "返回", false, palette).clicked() {
                                 lock.active_view = ActiveView::Translator;
                             }
                         });
@@ -96,20 +98,20 @@ pub(crate) fn render_settings_view(
                                 "微软官方通道默认无需填写 API Key，开箱即用；如有 Azure Key 可填入下方。",
                             )
                             .size(10.5)
-                            .color(theme::FAINT),
+                            .color(palette.faint),
                         );
                     }
 
                     // 取词模式设置项
                     ui.horizontal(|ui| {
-                        setting_label(ui, "取词模式");
+                        setting_label(ui, "取词模式", palette);
                         let mut mode = lock.selection_mode;
                         egui::ComboBox::from_id_salt("settings_mode_select")
                             .width(108.0)
                             .selected_text(
                                 egui::RichText::new(mode_label(mode))
-                                    .size(theme::FS_ACTION)
-                                    .color(theme::INK),
+                                    .size(palette.fs_action)
+                                    .color(palette.ink),
                             )
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -136,13 +138,61 @@ pub(crate) fn render_settings_view(
                         }
                     });
 
+                    // 外观主题与译文字号
+                    ui.horizontal(|ui| {
+                        setting_label(ui, "外观主题", palette);
+                        let mut theme_mode = lock.settings_theme;
+                        egui::ComboBox::from_id_salt("settings_theme_select")
+                            .width(82.0)
+                            .selected_text(
+                                egui::RichText::new(theme_mode_label(theme_mode))
+                                    .size(palette.fs_action)
+                                    .color(palette.ink),
+                            )
+                            .show_ui(ui, |ui| {
+                                for m in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                                    ui.selectable_value(&mut theme_mode, m, theme_mode_label(m));
+                                }
+                            });
+                        if theme_mode != lock.settings_theme {
+                            lock.settings_theme = theme_mode;
+                            config.ui.theme = theme_mode;
+                            let _ = config.save();
+                            sync_worker_config(lock, config);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("字号")
+                                .size(palette.fs_action)
+                                .color(palette.sub),
+                        );
+                        ui.spacing_mut().slider_width = 64.0;
+                        let mut font_size = lock.settings_font_size;
+                        let changed = ui
+                            .add(
+                                egui::Slider::new(&mut font_size, 12.0..=20.0)
+                                    .step_by(1.0)
+                                    .suffix(" px")
+                                    .show_value(true),
+                            )
+                            .changed();
+                        if changed {
+                            let clamped = font_size.clamp(12.0, 20.0);
+                            lock.settings_font_size = clamped;
+                            config.ui.font_size = clamped;
+                            let _ = config.save();
+                            sync_worker_config(lock, config);
+                        }
+                    });
+
                     // 快捷键设置项
                     ui.horizontal(|ui| {
-                        setting_label(ui, "快捷键");
+                        setting_label(ui, "快捷键", palette);
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut lock.settings_hotkey)
                                 .hint_text("如: alt+q")
-                                .font(egui::FontId::proportional(theme::FS_ACTION))
+                                .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(150.0),
                         );
                         if response.changed() {
@@ -150,7 +200,7 @@ pub(crate) fn render_settings_view(
                         }
                     });
                     ui.horizontal(|ui| {
-                        setting_label(ui, "启动");
+                        setting_label(ui, "启动", palette);
                         if ui
                             .checkbox(&mut config.ui.start_hidden, "启动时隐藏浮窗")
                             .changed()
@@ -167,12 +217,29 @@ pub(crate) fn render_settings_view(
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        setting_label(ui, "容灾", palette);
+                        let mut fallback_enabled = lock.settings_fallback_to_microsoft;
+                        if ui
+                            .checkbox(
+                                &mut fallback_enabled,
+                                "LLM 引擎失败时自动回退至微软翻译",
+                            )
+                            .changed()
+                        {
+                            lock.settings_fallback_to_microsoft = fallback_enabled;
+                            config.fallback_provider =
+                                fallback_enabled.then(|| "microsoft".to_string());
+                            let _ = config.save();
+                            sync_worker_config(lock, config);
+                        }
+                    });
                     if let Some((ok, ref msg)) = lock.autostart_feedback {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(msg)
-                                    .size(theme::FS_ACTION)
-                                    .color(if ok { theme::OK } else { theme::ERR }),
+                                    .size(palette.fs_action)
+                                    .color(if ok { palette.ok } else { palette.err }),
                             )
                             .wrap(),
                         );
@@ -181,8 +248,8 @@ pub(crate) fn render_settings_view(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(msg)
-                                    .size(theme::FS_ACTION)
-                                    .color(if *ok { theme::OK } else { theme::ERR }),
+                                    .size(palette.fs_action)
+                                    .color(if *ok { palette.ok } else { palette.err }),
                             )
                             .wrap(),
                         );
@@ -190,42 +257,42 @@ pub(crate) fn render_settings_view(
 
                     // API Key 输入
                     ui.horizontal(|ui| {
-                        setting_label(ui, "API Key");
+                        setting_label(ui, "API Key", palette);
                         ui.add(
                             egui::TextEdit::singleline(&mut lock.settings_api_key)
                                 .password(!*show_key_plain)
-                                .font(egui::FontId::proportional(theme::FS_ACTION))
+                                .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width((ui.available_width() - 48.0).max(40.0)),
                         );
                         let eye = if *show_key_plain { "隐藏" } else { "显示" };
-                        if text_button(ui, eye, false).clicked() {
+                        if text_button(ui, eye, false, palette).clicked() {
                             *show_key_plain = !*show_key_plain;
                         }
                     });
 
                     // Base URL 输入
                     ui.horizontal(|ui| {
-                        setting_label(ui, "Base URL");
+                        setting_label(ui, "Base URL", palette);
                         ui.add(
                             egui::TextEdit::singleline(&mut lock.settings_base_url)
-                                .font(egui::FontId::proportional(theme::FS_ACTION))
+                                .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(ui.available_width()),
                         );
                     });
 
                     // Model 名称输入
                     ui.horizontal(|ui| {
-                        setting_label(ui, "模型");
+                        setting_label(ui, "模型", palette);
                         ui.add(
                             egui::TextEdit::singleline(&mut lock.settings_model)
-                                .font(egui::FontId::proportional(theme::FS_ACTION))
+                                .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(ui.available_width()),
                         );
                     });
 
                     if lock.settings_provider != "microsoft" {
                         ui.horizontal(|ui| {
-                            setting_label(ui, "流式");
+                            setting_label(ui, "流式", palette);
                             ui.checkbox(&mut lock.settings_stream, "启用流式输出 (SSE)");
                         });
                     }
@@ -236,10 +303,10 @@ pub(crate) fn render_settings_view(
                     ui.horizontal(|ui| {
                         let test_btn = egui::Button::new(
                             egui::RichText::new("测试连接")
-                                .size(theme::FS_ACTION)
-                                .color(theme::SUB),
+                                .size(palette.fs_action)
+                                .color(palette.sub),
                         )
-                        .fill(theme::FILL)
+                        .fill(palette.fill)
                         .stroke(egui::Stroke::NONE)
                         .corner_radius(6.0);
                         if ui
@@ -272,12 +339,17 @@ pub(crate) fn render_settings_view(
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save_text_color = if palette.is_dark {
+                                palette.surface
+                            } else {
+                                egui::Color32::WHITE
+                            };
                             let save_btn = egui::Button::new(
                                 egui::RichText::new("保存")
-                                    .size(theme::FS_ACTION)
-                                    .color(egui::Color32::WHITE),
+                                    .size(palette.fs_action)
+                                    .color(save_text_color),
                             )
-                            .fill(theme::INK)
+                            .fill(palette.ink)
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(6.0);
                             if ui.add(save_btn).clicked() {
@@ -297,6 +369,12 @@ pub(crate) fn render_settings_view(
                                 p_cfg.model = lock.settings_model.clone();
                                 p_cfg.stream = lock.settings_stream;
                                 config.providers.insert(p_name, p_cfg);
+
+                                config.ui.theme = lock.settings_theme;
+                                config.ui.font_size = lock.settings_font_size.clamp(12.0, 20.0);
+                                config.fallback_provider = lock
+                                    .settings_fallback_to_microsoft
+                                    .then(|| "microsoft".to_string());
 
                                 // 同步更新快捷键配置
                                 if new_hotkey != config.selection.hotkey {
@@ -324,12 +402,12 @@ pub(crate) fn render_settings_view(
                     if let Some((ok, ref msg)) = lock.test_feedback {
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
-                            status_dot(ui, if ok { theme::OK } else { theme::ERR });
+                            status_dot(ui, if ok { palette.ok } else { palette.err });
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(msg)
-                                        .size(theme::FS_ACTION)
-                                        .color(if ok { theme::SUB } else { theme::ERR }),
+                                        .size(palette.fs_action)
+                                        .color(if ok { palette.sub } else { palette.err }),
                                 )
                                 .wrap(),
                             );
@@ -352,7 +430,7 @@ mod tests {
         let (output, used) = render(size, TranslationStatus::Idle, ActiveView::Settings, 0.33, false);
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
         assert!(bounds.contains_rect(used), "{used:?}");
-        for label in ["设置", "返回", "微软翻译"] {
+        for label in ["设置", "返回", "微软翻译", "外观主题", "开机自启"] {
             let text = texts(&output);
             assert!(
                 text.iter()

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cache::SQLiteCache;
-use crate::config::{AppConfig, SelectionMode};
+use crate::config::{AppConfig, SelectionMode, provider_display_name};
 use crate::gui::platform;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
@@ -39,6 +39,7 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Op
                 state.active_view = ActiveView::Translator;
                 state.current_hash_key = None;
                 state.current_is_favorite = false;
+                state.fallback_notice = None;
                 state.status = TranslationStatus::Error {
                     original_text: String::new(),
                     message,
@@ -157,6 +158,7 @@ pub(crate) async fn handle_worker_events(
                             lock.edit_text = text.clone();
                             lock.current_hash_key = None;
                             lock.current_is_favorite = false;
+                            lock.fallback_notice = None;
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
@@ -410,6 +412,64 @@ pub(crate) async fn handle_worker_events(
     }
 }
 
+async fn try_provider_translation(
+    provider_name: &str,
+    config: &AppConfig,
+    req: &TranslationRequest,
+    raw_text: &str,
+    cache: &SQLiteCache,
+    state: &Arc<Mutex<SharedPopupState>>,
+    request_id: u64,
+) -> Result<(crate::models::TranslationResult, String, bool), String> {
+    if let Some((cached, hash_key, is_fav)) = cache.get_entry(req, provider_name) {
+        println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
+        return Ok((cached, hash_key, is_fav));
+    }
+
+    let provider_cfg = config
+        .providers
+        .get(provider_name)
+        .ok_or_else(|| format!("找不到服务商 [{provider_name}] 配置"))?;
+
+    let translator = create_translator(provider_cfg);
+    let outcome = translator
+        .translate_stream(req, |delta| {
+            append_streaming_delta(state, request_id, raw_text, provider_name, delta);
+        })
+        .await;
+
+    if !is_latest(state, request_id) {
+        return Err("cancelled".into());
+    }
+
+    match outcome {
+        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
+            println!(
+                "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
+                res.latency_ms, res.translated_text
+            );
+            let hash_key = cache.put(&res).unwrap_or_else(|| {
+                SQLiteCache::compute_hash(
+                    &res.original_text,
+                    &res.source_lang,
+                    &res.target_lang,
+                    &res.provider,
+                )
+            });
+            let is_fav = cache.is_favorite(&hash_key);
+            Ok((res, hash_key, is_fav))
+        }
+        Ok(res) => {
+            eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
+            Err(res.translated_text)
+        }
+        Err(e) => {
+            eprintln!("[Yanxi] 请求异常: {e}");
+            Err(e.to_string())
+        }
+    }
+}
+
 pub(crate) async fn perform_translation(
     job: TranslationJob,
     config: AppConfig,
@@ -437,81 +497,85 @@ pub(crate) async fn perform_translation(
         return;
     }
 
-    // 1. 本地缓存秒开（直接透传真实主键与收藏状态，避免 auto 模糊命中时键漂移）
-    if let Some((cached, hash_key, is_fav)) = cache.get_entry(&req, &provider_name) {
-        println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        publish_success(&state, request_id, cached, hash_key, is_fav);
-        return;
-    }
-
-    // 2. 调用服务商接口
-    let provider_cfg = match config.providers.get(&provider_name) {
-        Some(cfg) => cfg,
-        None => {
-            publish_status(
-                &state,
-                request_id,
-                TranslationStatus::Error {
-                    original_text: text.clone(),
-                    message: format!("找不到服务商 [{provider_name}] 配置"),
-                },
-            );
+    let primary_err = match try_provider_translation(
+        &provider_name,
+        &config,
+        &req,
+        &text,
+        &cache,
+        &state,
+        request_id,
+    )
+    .await
+    {
+        Ok((res, hash_key, is_fav)) => {
+            publish_success(&state, request_id, res, hash_key, is_fav, None);
             return;
+        }
+        Err(err) => {
+            if !is_latest(&state, request_id) {
+                println!("[Yanxi] 丢弃过期翻译结果 (请求 #{request_id})");
+                return;
+            }
+            err
         }
     };
 
-    let translator = create_translator(provider_cfg);
-    let outcome = translator
-        .translate_stream(&req, |delta| {
-            append_streaming_delta(&state, request_id, &text, &provider_name, delta);
-        })
-        .await;
-
-    if !is_latest(&state, request_id) {
-        println!("[Yanxi] 丢弃过期翻译结果 (请求 #{request_id})");
-        return;
-    }
-
-    match outcome {
-        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
-            println!(
-                "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
-                res.latency_ms, res.translated_text
+    if let Some(ref fb_name) = config.fallback_provider {
+        if fb_name != &provider_name && config.providers.contains_key(fb_name) {
+            eprintln!(
+                "[Yanxi] 主引擎 [{provider_name}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
             );
-            let hash_key = cache.put(&res).unwrap_or_else(|| {
-                SQLiteCache::compute_hash(
-                    &res.original_text,
-                    &res.source_lang,
-                    &res.target_lang,
-                    &res.provider,
-                )
-            });
-            let is_fav = cache.is_favorite(&hash_key);
-            publish_success(&state, request_id, res, hash_key, is_fav);
-        }
-        Ok(res) => {
-            eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
-            publish_status(
+            match try_provider_translation(
+                fb_name,
+                &config,
+                &req,
+                &text,
+                &cache,
                 &state,
                 request_id,
-                TranslationStatus::Error {
-                    original_text: text,
-                    message: res.translated_text,
-                },
-            );
-        }
-        Err(e) => {
-            eprintln!("[Yanxi] 请求异常: {e}");
-            publish_status(
-                &state,
-                request_id,
-                TranslationStatus::Error {
-                    original_text: text,
-                    message: e.to_string(),
-                },
-            );
+            )
+            .await
+            {
+                Ok((res, hash_key, is_fav)) => {
+                    let notice = format!(
+                        "{} 失败，已自动回退至 {}",
+                        provider_display_name(&provider_name),
+                        provider_display_name(fb_name),
+                    );
+                    publish_success(&state, request_id, res, hash_key, is_fav, Some(notice));
+                    return;
+                }
+                Err(fb_err) => {
+                    if !is_latest(&state, request_id) {
+                        println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
+                        return;
+                    }
+                    publish_status(
+                        &state,
+                        request_id,
+                        TranslationStatus::Error {
+                            original_text: text,
+                            message: format!(
+                                "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
+                                provider_display_name(fb_name)
+                            ),
+                        },
+                    );
+                    return;
+                }
+            }
         }
     }
+
+    publish_status(
+        &state,
+        request_id,
+        TranslationStatus::Error {
+            original_text: text,
+            message: primary_err,
+        },
+    );
 }
 
 fn spawn_translation_task(
@@ -524,6 +588,7 @@ fn spawn_translation_task(
         lock.request_seq = job.request_id;
         lock.current_hash_key = None;
         lock.current_is_favorite = false;
+        lock.fallback_notice = None;
         lock.request_repaint();
     }
     let state_task = Arc::clone(state);
@@ -549,6 +614,7 @@ fn append_streaming_delta(
         if lock.request_seq == request_id {
             lock.current_hash_key = None;
             lock.current_is_favorite = false;
+            lock.fallback_notice = None;
             match &mut lock.status {
                 TranslationStatus::Streaming { partial_text, .. } => {
                     partial_text.push_str(delta);
@@ -572,11 +638,13 @@ fn publish_success(
     res: crate::models::TranslationResult,
     hash_key: String,
     is_favorite: bool,
+    fallback_notice: Option<String>,
 ) {
     if let Ok(mut lock) = state.lock() {
         if lock.request_seq == request_id {
             lock.current_hash_key = Some(hash_key);
             lock.current_is_favorite = is_favorite;
+            lock.fallback_notice = fallback_notice;
             lock.status = TranslationStatus::Success(res);
             lock.request_repaint();
         }
@@ -594,6 +662,7 @@ fn publish_status(
         if lock.request_seq == request_id {
             lock.current_hash_key = None;
             lock.current_is_favorite = false;
+            lock.fallback_notice = None;
             lock.status = status;
             lock.request_repaint();
         }
@@ -691,5 +760,104 @@ mod tests {
             },
         );
         assert_eq!(state.lock().unwrap().status, current);
+    }
+
+    fn spawn_mock_http_server(status_line: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status_line.to_string();
+        let payload = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn primary_failure_auto_fallbacks_to_fallback_provider_without_mutating_active_provider() {
+        use crate::config::ProviderConfig;
+        use rusqlite::Connection;
+
+        let fail_url = spawn_mock_http_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let ok_url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"回退译文"}}]}"#,
+        );
+
+        let mut config = AppConfig {
+            active_provider: "deepseek".into(),
+            fallback_provider: Some("custom".into()),
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                name: "deepseek".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: fail_url,
+                api_key: "sk-fail".into(),
+                model: "m1".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+        config.providers.insert(
+            "custom".into(),
+            ProviderConfig {
+                name: "custom".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: ok_url,
+                api_key: "sk-ok".into(),
+                model: "m2".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        state.lock().unwrap().request_seq = 1;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(perform_translation(
+            TranslationJob {
+                text: "hello".into(),
+                source_lang: "en".into(),
+                target_lang: "zh-CN".into(),
+                provider_name: "deepseek".into(),
+                request_id: 1,
+            },
+            config.clone(),
+            cache.clone(),
+            Arc::clone(&state),
+        ));
+
+        let locked = state.lock().unwrap();
+        assert_eq!(config.active_provider, "deepseek");
+        assert!(locked.fallback_notice.as_deref().unwrap().contains("DeepSeek"));
+        assert!(matches!(
+            &locked.status,
+            TranslationStatus::Success(res)
+                if res.provider == "custom" && res.translated_text == "回退译文"
+        ));
+        let cached = cache.get(
+            &TranslationRequest::with_langs("hello", "en", "zh-CN"),
+            "custom",
+        );
+        assert_eq!(cached.unwrap().translated_text, "回退译文");
     }
 }

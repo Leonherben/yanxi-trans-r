@@ -98,6 +98,17 @@ impl SelectionConfig {
     }
 }
 
+pub fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "microsoft" => "微软翻译",
+        "deepseek" => "DeepSeek",
+        "openai" => "OpenAI",
+        "zhipu" => "智谱GLM",
+        "custom" => "本地Ollama",
+        _ => "自定义",
+    }
+}
+
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

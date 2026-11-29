@@ -5,10 +5,10 @@ use std::time::Duration;
 use super::platform::{self, WindowMoveRequest};
 use super::state::{ActiveView, SharedPopupState};
 use super::views::{
-    self, history::render_history_view, render_header_bar, settings::render_settings_view, theme,
-    translator::render_translator_view,
+    self, history::render_history_view, render_header_bar, settings::render_settings_view,
+    theme::sync_theme_and_palette, translator::render_translator_view,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ThemeMode};
 
 pub struct PopupApp {
     state: Arc<Mutex<SharedPopupState>>,
@@ -16,6 +16,8 @@ pub struct PopupApp {
     show_key_plain: bool,
     last_visible: Option<bool>,
     last_pinned: Option<bool>,
+    last_theme_mode: Option<ThemeMode>,
+    last_resolved_dark: Option<bool>,
     was_focused: bool,
     is_resizing_splitter: bool,
     initial_sized: bool,
@@ -35,6 +37,8 @@ impl PopupApp {
             show_key_plain: false,
             last_visible: None,
             last_pinned: None,
+            last_theme_mode: None,
+            last_resolved_dark: None,
             was_focused: false,
             is_resizing_splitter: false,
             initial_sized: false,
@@ -320,17 +324,29 @@ impl PopupApp {
         self.handle_edge_resize(ui, lock, &mut ops);
 
         let mut trigger_retranslate = false;
+        let (theme_mode, font_size) = if lock.active_view == ActiveView::Settings {
+            (lock.settings_theme, lock.settings_font_size)
+        } else {
+            (self.config.ui.theme, self.config.ui.effective_font_size())
+        };
+        let palette = sync_theme_and_palette(
+            ui.ctx(),
+            theme_mode,
+            font_size,
+            &mut self.last_theme_mode,
+            &mut self.last_resolved_dark,
+        );
 
         // ==================== 主悬浮窗外部容器 ====================
         egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(egui::Stroke::new(1.0, theme::LINE))
+            .fill(palette.surface)
+            .stroke(egui::Stroke::new(1.0, palette.line))
             .corner_radius(14.0)
             .shadow(egui::epaint::Shadow {
                 offset: [0, 10],
                 blur: 26,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(24),
+                color: palette.shadow,
             })
             .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
@@ -342,6 +358,7 @@ impl PopupApp {
                     lock,
                     &mut self.config,
                     self.drag_anchor.is_some(),
+                    &palette,
                 );
                 if header.trigger_retranslate {
                     trigger_retranslate = true;
@@ -364,11 +381,17 @@ impl PopupApp {
 
                 match lock.active_view {
                     ActiveView::Settings => {
-                        render_settings_view(ui, lock, &mut self.config, &mut self.show_key_plain);
+                        render_settings_view(
+                            ui,
+                            lock,
+                            &mut self.config,
+                            &mut self.show_key_plain,
+                            &palette,
+                        );
                         return;
                     }
                     ActiveView::History => {
-                        render_history_view(ui, lock);
+                        render_history_view(ui, lock, &palette);
                         return;
                     }
                     ActiveView::Translator => {}
@@ -379,6 +402,7 @@ impl PopupApp {
                     lock,
                     &mut self.config,
                     &mut self.is_resizing_splitter,
+                    &palette,
                 ) {
                     trigger_retranslate = true;
                 }

@@ -5,7 +5,8 @@ use eframe::egui;
 use crate::config::AppConfig;
 use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
 use crate::gui::views::{
-    footer_row, footer_star_button, pane_footer_rect, record_control, text_button, theme,
+    footer_row, footer_star_button, markdown::build_markdown_layout_job, pane_footer_rect,
+    record_control, text_button, theme::ThemePalette,
 };
 use crate::tts::{Accent, has_english_text};
 
@@ -14,6 +15,7 @@ pub(crate) fn render_translator_view(
     lock: &mut SharedPopupState,
     config: &mut AppConfig,
     is_resizing_splitter: &mut bool,
+    palette: &ThemePalette,
 ) -> bool {
     let mut trigger_retranslate = false;
     let status = lock.status.clone();
@@ -60,8 +62,8 @@ pub(crate) fn render_translator_view(
                                 .hint_text("输入或划选文本，按回车翻译")
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(1)
-                                .font(egui::FontId::proportional(13.0))
-                                .text_color(theme::INK)
+                                .font(egui::FontId::proportional((palette.fs_body + 0.5).min(17.0)))
+                                .text_color(palette.ink)
                                 .frame(egui::Frame::NONE),
                         )
                     })
@@ -81,6 +83,7 @@ pub(crate) fn render_translator_view(
                         "收起原文"
                     },
                     false,
+                    palette,
                 )
                 .clicked()
                 {
@@ -88,10 +91,10 @@ pub(crate) fn render_translator_view(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if text_button(ui, "翻译", true).clicked() {
+                    if text_button(ui, "翻译", true, palette).clicked() {
                         trigger_retranslate = true;
                     }
-                    if text_button(ui, "复制", false)
+                    if text_button(ui, "复制", false, palette)
                         .on_hover_text("复制原文")
                         .clicked()
                     {
@@ -100,15 +103,22 @@ pub(crate) fn render_translator_view(
                         }
                     }
                     if !lock.only_translation {
-                        if text_button(ui, "清空", false).clicked() {
+                        if text_button(ui, "清空", false, palette).clicked() {
                             lock.edit_text.clear();
+                            lock.fallback_notice = None;
                             lock.status = TranslationStatus::Idle;
                         }
                         if has_english_text(&lock.edit_text) {
-                            if text_button(ui, "US", false).on_hover_text("美音").clicked() {
+                            if text_button(ui, "US", false, palette)
+                                .on_hover_text("美音")
+                                .clicked()
+                            {
                                 lock.play_tts(&lock.edit_text, Accent::Us);
                             }
-                            if text_button(ui, "UK", false).on_hover_text("英音").clicked() {
+                            if text_button(ui, "UK", false, palette)
+                                .on_hover_text("英音")
+                                .clicked()
+                            {
                                 lock.play_tts(&lock.edit_text, Accent::Uk);
                             }
                         }
@@ -149,13 +159,16 @@ pub(crate) fn render_translator_view(
     ui.painter().hline(
         (content.left() + 12.0)..=(content.right() - 12.0),
         splitter_rect.center().y,
-        egui::Stroke::new(1.0, theme::LINE),
+        egui::Stroke::new(1.0, palette.line),
     );
     ui.painter().rect_filled(
         egui::Rect::from_center_size(splitter_rect.center(), egui::vec2(30.0, 3.0)),
         2.0,
-        theme::LINE_STRONG,
+        palette.line_strong,
     );
+
+    let mut retry_with_microsoft: Option<String> = None;
+    let fallback_notice = lock.fallback_notice.clone();
 
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(translation_rect.shrink2(egui::vec2(12.0, 2.0))),
@@ -174,7 +187,8 @@ pub(crate) fn render_translator_view(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new("划选文本，或输入后回车翻译")
-                                    .color(theme::FAINT),
+                                    .size(palette.fs_body)
+                                    .color(palette.faint),
                             )
                             .wrap(),
                         );
@@ -182,58 +196,74 @@ pub(crate) fn render_translator_view(
                     TranslationStatus::Loading { .. } => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.colored_label(theme::SUB, "正在翻译…");
+                            ui.colored_label(palette.sub, "正在翻译…");
                         });
                         ui.ctx().request_repaint_after(Duration::from_millis(80));
                     }
                     TranslationStatus::Streaming { partial_text, .. } => {
                         if !partial_text.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(partial_text)
-                                        .size(theme::FS_TRANS)
-                                        .color(theme::INK),
-                                )
-                                .wrap(),
-                            );
+                            let job = build_markdown_layout_job(partial_text, palette);
+                            ui.add(egui::Label::new(job).selectable(true).wrap());
                         }
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.colored_label(theme::SUB, "生成中…");
+                            ui.colored_label(palette.sub, "生成中…");
                         });
                         ui.ctx().request_repaint_after(Duration::from_millis(80));
                     }
                     TranslationStatus::Success(result) => {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&result.translated_text)
-                                    .size(theme::FS_TRANS)
-                                    .color(theme::INK),
-                            )
-                            .wrap(),
-                        );
+                        if let Some(ref notice) = fallback_notice {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(notice)
+                                        .size(palette.fs_action)
+                                        .color(palette.ok),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        let job = build_markdown_layout_job(&result.translated_text, palette);
+                        ui.add(egui::Label::new(job).selectable(true).wrap());
                         if let Some(phonetic) = &result.phonetic {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(phonetic)
-                                        .size(theme::FS_ACTION)
-                                        .color(theme::SUB),
+                                        .size(palette.fs_action)
+                                        .color(palette.sub),
                                 )
                                 .wrap(),
                             );
                         }
                     }
-                    TranslationStatus::Error { message, .. } => {
+                    TranslationStatus::Error {
+                        original_text,
+                        message,
+                    } => {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(format!("翻译异常：{message}"))
-                                    .color(theme::ERR),
+                                    .size(palette.fs_body)
+                                    .color(palette.err),
                             )
                             .wrap(),
                         );
-                        if text_button(ui, "重试", true).clicked() {
-                            trigger_retranslate = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if text_button(ui, "重试", true, palette).clicked() {
+                                trigger_retranslate = true;
+                            }
+                            if lock.active_provider != "microsoft" {
+                                let retry_src = if !lock.edit_text.trim().is_empty() {
+                                    lock.edit_text.clone()
+                                } else {
+                                    original_text.clone()
+                                };
+                                if !retry_src.trim().is_empty()
+                                    && text_button(ui, "用微软翻译重试", false, palette).clicked()
+                                {
+                                    retry_with_microsoft = Some(retry_src);
+                                }
+                            }
+                        });
                     }
                 });
             footer_row(ui, footer_rect, "translation_footer", |ui| {
@@ -247,14 +277,19 @@ pub(crate) fn render_translator_view(
                 };
                 let label = ui.label(
                     egui::RichText::new(label)
-                        .size(theme::FS_ACTION)
-                        .color(theme::SUB),
+                        .size(palette.fs_action)
+                        .color(palette.sub),
                 );
                 record_control(ui, "translation_status", label.rect);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if text_button(ui, if is_copied { "已复制" } else { "复制译文" }, true)
-                        .clicked()
+                    if text_button(
+                        ui,
+                        if is_copied { "已复制" } else { "复制译文" },
+                        true,
+                        palette,
+                    )
+                    .clicked()
                     {
                         let text = match &status {
                             TranslationStatus::Success(result) => result.translated_text.clone(),
@@ -273,17 +308,23 @@ pub(crate) fn render_translator_view(
                     }
                     if let TranslationStatus::Success(result) = &status {
                         if let Some(hash_key) = lock.current_hash_key.clone() {
-                            if footer_star_button(ui, lock.current_is_favorite).clicked() {
+                            if footer_star_button(ui, lock.current_is_favorite, palette).clicked() {
                                 if let Some(ref tx) = lock.tx_command {
                                     let _ = tx.send(GuiCommand::ToggleFavorite { hash_key });
                                 }
                             }
                         }
                         if has_english_text(&result.translated_text) {
-                            if text_button(ui, "US", false).on_hover_text("美音").clicked() {
+                            if text_button(ui, "US", false, palette)
+                                .on_hover_text("美音")
+                                .clicked()
+                            {
                                 lock.play_tts(&result.translated_text, Accent::Us);
                             }
-                            if text_button(ui, "UK", false).on_hover_text("英音").clicked() {
+                            if text_button(ui, "UK", false, palette)
+                                .on_hover_text("英音")
+                                .clicked()
+                            {
                                 lock.play_tts(&result.translated_text, Accent::Uk);
                             }
                         }
@@ -292,6 +333,11 @@ pub(crate) fn render_translator_view(
             });
         },
     );
+
+    if let Some(src) = retry_with_microsoft {
+        lock.trigger_translate_with_provider(&src, "microsoft");
+        return false;
+    }
 
     trigger_retranslate
 }
@@ -394,8 +440,10 @@ mod tests {
         assert!(app.state_arc_for_test().lock().unwrap().is_pinned);
         let output = interaction_frame(&mut app, &ctx, vec![]);
         let pin = control_rect(&ctx, "pin");
+        let expected_fill =
+            theme::ThemePalette::for_font_size(ctx.theme() == egui::Theme::Dark, 16.0).active_fill;
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(rect) if rect.rect == pin && rect.fill == theme::ACTIVE_FILL)));
+            egui::Shape::Rect(rect) if rect.rect == pin && rect.fill == expected_fill)));
         output.drop_without_applying_deltas();
         {
             let state_arc = app.state_arc_for_test();

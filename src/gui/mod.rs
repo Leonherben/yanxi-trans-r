@@ -327,8 +327,15 @@ pub fn run_gui_with_options(
         "yanxi-popup",
         native_options,
         Box::new(move |cc| {
-            // 使用清新优雅的明亮主题，圆润高对比
-            cc.egui_ctx.set_visuals(eframe::egui::Visuals::light());
+            let mut init_theme_mode = None;
+            let mut init_dark = None;
+            let _ = views::theme::sync_theme_and_palette(
+                &cc.egui_ctx,
+                config.ui.theme,
+                config.ui.effective_font_size(),
+                &mut init_theme_mode,
+                &mut init_dark,
+            );
             fonts::configure_cjk_fonts(&cc.egui_ctx);
             // Use our own native handle: matching windows by title can bind to a
             // different yanxi window when several instances are visible.
