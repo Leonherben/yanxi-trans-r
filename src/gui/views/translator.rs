@@ -9,7 +9,7 @@ use crate::gui::views::{
     record_control, text_button, theme::ThemePalette,
 };
 use crate::models::PromptPreset;
-use crate::tts::{Accent, has_english_text};
+use crate::tts::{TtsVoice, detect_tts_voice};
 
 pub(crate) fn render_translator_view(
     ui: &mut egui::Ui,
@@ -109,20 +109,14 @@ pub(crate) fn render_translator_view(
                             lock.fallback_notice = None;
                             lock.status = TranslationStatus::Idle;
                         }
-                        if has_english_text(&lock.edit_text) {
-                            if text_button(ui, "US", false, palette)
-                                .on_hover_text("美音")
-                                .clicked()
-                            {
-                                lock.play_tts(&lock.edit_text, Accent::Us);
-                            }
-                            if text_button(ui, "UK", false, palette)
-                                .on_hover_text("英音")
-                                .clicked()
-                            {
-                                lock.play_tts(&lock.edit_text, Accent::Uk);
-                            }
-                        }
+                        render_tts_buttons(
+                            ui,
+                            lock,
+                            &lock.edit_text,
+                            Some(&lock.source_lang),
+                            "朗读原文",
+                            palette,
+                        );
                     }
                 });
             });
@@ -341,20 +335,14 @@ pub(crate) fn render_translator_view(
                                 }
                             }
                         }
-                        if has_english_text(&result.translated_text) {
-                            if text_button(ui, "US", false, palette)
-                                .on_hover_text("美音")
-                                .clicked()
-                            {
-                                lock.play_tts(&result.translated_text, Accent::Us);
-                            }
-                            if text_button(ui, "UK", false, palette)
-                                .on_hover_text("英音")
-                                .clicked()
-                            {
-                                lock.play_tts(&result.translated_text, Accent::Uk);
-                            }
-                        }
+                        render_tts_buttons(
+                            ui,
+                            lock,
+                            &result.translated_text,
+                            Some(&result.target_lang),
+                            "朗读译文",
+                            palette,
+                        );
                     }
                 });
             });
@@ -367,6 +355,43 @@ pub(crate) fn render_translator_view(
     }
 
     trigger_retranslate
+}
+
+fn render_tts_buttons(
+    ui: &mut egui::Ui,
+    lock: &SharedPopupState,
+    text: &str,
+    lang_hint: Option<&str>,
+    hover_prefix: &str,
+    palette: &ThemePalette,
+) {
+    if !text.chars().any(char::is_alphanumeric) {
+        return;
+    }
+    match detect_tts_voice(text, lang_hint) {
+        TtsVoice::EnUs | TtsVoice::EnUk => {
+            if text_button(ui, "US", false, palette)
+                .on_hover_text(format!("{hover_prefix}（美音）"))
+                .clicked()
+            {
+                lock.play_tts_voice(text, TtsVoice::EnUs);
+            }
+            if text_button(ui, "UK", false, palette)
+                .on_hover_text(format!("{hover_prefix}（英音）"))
+                .clicked()
+            {
+                lock.play_tts_voice(text, TtsVoice::EnUk);
+            }
+        }
+        voice => {
+            if text_button(ui, "朗读", false, palette)
+                .on_hover_text(hover_prefix)
+                .clicked()
+            {
+                lock.play_tts_voice(text, voice);
+            }
+        }
+    }
 }
 
 fn preset_pill(
@@ -849,6 +874,36 @@ mod tests {
                 provider,
                 ..
             } if provider == "deepseek"
+        ));
+    }
+
+    #[test]
+    fn multilingual_tts_renders_langdu_button_and_dispatches_detected_voice() {
+        use crate::tts::TtsVoice;
+
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        state.edit_text = "東京タワー".into();
+        state.source_lang = "ja".into();
+        state.target_lang = "zh-CN".into();
+        state.status = TranslationStatus::Success(TranslationResult {
+            original_text: "東京タワー".into(),
+            translated_text: "东京塔".into(),
+            source_lang: "ja".into(),
+            target_lang: "zh-CN".into(),
+            phonetic: Some("/test/".into()),
+            ..TranslationResult::error("東京タワー", "unused", "microsoft")
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+        click_control(&mut app, &ctx, "朗读");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::PlayTts {
+                voice: TtsVoice::Ja | TtsVoice::ZhCn,
+                ..
+            }
         ));
     }
 }

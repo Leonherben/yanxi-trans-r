@@ -323,10 +323,10 @@ pub(crate) async fn handle_worker_events(
                             }
                         });
                     }
-                    GuiCommand::PlayTts { text, accent } => {
-                        println!("[Yanxi] 播放发音: \"{}\" ({:?})", text, accent);
+                    GuiCommand::PlayTts { text, voice } => {
+                        println!("[Yanxi] 播放发音: \"{}\" ({:?})", text, voice);
                         tokio::spawn(async move {
-                            crate::tts::play_pronunciation(&text, accent).await;
+                            crate::tts::play_speech(&text, voice).await;
                         });
                     }
                     GuiCommand::SaveConfig(new_cfg) => {

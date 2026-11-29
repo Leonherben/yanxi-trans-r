@@ -114,7 +114,7 @@ pub(crate) async fn perform_translation(
     .await
     {
         Ok((res, hash_key, is_fav)) => {
-            publish_success(&state, request_id, res, hash_key, is_fav, None);
+            finish_translation_success(&state, &cache, request_id, res, hash_key, is_fav, None);
             return;
         }
         Err(err) => {
@@ -157,7 +157,15 @@ pub(crate) async fn perform_translation(
                                 provider_display_name(&provider_name),
                                 provider_display_name(fb_name),
                             );
-                            publish_success(&state, request_id, res, hash_key, is_fav, Some(notice));
+                            finish_translation_success(
+                                &state,
+                                &cache,
+                                request_id,
+                                res,
+                                hash_key,
+                                is_fav,
+                                Some(notice),
+                            );
                             return;
                         }
                         Err(fb_err) => {
@@ -244,6 +252,68 @@ fn append_streaming_delta(
                 }
             }
             lock.request_repaint();
+        }
+    }
+}
+
+fn finish_translation_success(
+    state: &Arc<Mutex<SharedPopupState>>,
+    cache: &SQLiteCache,
+    request_id: u64,
+    res: crate::models::TranslationResult,
+    hash_key: String,
+    is_favorite: bool,
+    fallback_notice: Option<String>,
+) {
+    let should_lookup_phonetic = res.phonetic.is_none()
+        && crate::phonetic::normalize_english_word(&res.original_text).is_some();
+    let original_for_ipa = res.original_text.clone();
+    let hash_for_ipa = hash_key.clone();
+
+    publish_success(state, request_id, res, hash_key, is_favorite, fallback_notice);
+
+    if should_lookup_phonetic {
+        let state_task = Arc::clone(state);
+        let cache_task = cache.clone();
+        tokio::spawn(async move {
+            let fetched = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                crate::phonetic::fetch_english_phonetic(&original_for_ipa),
+            )
+            .await
+            .ok()
+            .flatten();
+            if let Some(phonetic) = fetched {
+                apply_phonetic_enrichment(
+                    &state_task,
+                    &cache_task,
+                    request_id,
+                    &hash_for_ipa,
+                    &original_for_ipa,
+                    phonetic,
+                );
+            }
+        });
+    }
+}
+
+pub(crate) fn apply_phonetic_enrichment(
+    state: &Arc<Mutex<SharedPopupState>>,
+    cache: &SQLiteCache,
+    request_id: u64,
+    hash_key: &str,
+    original_text: &str,
+    phonetic: String,
+) {
+    let _ = cache.update_phonetic(hash_key, &phonetic);
+    if let Ok(mut lock) = state.lock() {
+        if lock.request_seq == request_id {
+            if let TranslationStatus::Success(ref mut current) = lock.status {
+                if current.original_text == original_text && current.phonetic.is_none() {
+                    current.phonetic = Some(phonetic);
+                    lock.request_repaint();
+                }
+            }
         }
     }
 }
@@ -556,5 +626,69 @@ mod tests {
                     && res.preset == PromptPreset::Explain
                     && res.translated_text == "结构化解释"
         ));
+    }
+
+    #[test]
+    fn async_phonetic_enrichment_updates_cache_and_active_result_but_ignores_stale_request() {
+        use crate::models::TranslationResult;
+        use rusqlite::Connection;
+
+        let config = AppConfig::default();
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let req = TranslationRequest::with_langs("serendipity", "en", "zh-CN");
+        let res = TranslationResult {
+            original_text: "serendipity".into(),
+            translated_text: "意外发现珍奇事物的运气".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            provider: "microsoft".into(),
+            latency_ms: 10.0,
+            from_cache: false,
+            phonetic: None,
+            detected_lang: Some("en".into()),
+            preset: PromptPreset::Translate,
+        };
+        let hk = cache.put(&res).unwrap();
+
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        {
+            let mut lock = state.lock().unwrap();
+            lock.request_seq = 5;
+            lock.status = TranslationStatus::Success(res);
+        }
+
+        // Stale request id should still persist to cache if desired, wait: state must NOT be overwritten.
+        apply_phonetic_enrichment(
+            &state,
+            &cache,
+            4,
+            &hk,
+            "serendipity",
+            "/ˌsɛrənˈdɪpɪti/".into(),
+        );
+        assert!(matches!(
+            &state.lock().unwrap().status,
+            TranslationStatus::Success(r) if r.phonetic.is_none()
+        ));
+
+        // Matching request id updates in-place AND persists to cache.
+        apply_phonetic_enrichment(
+            &state,
+            &cache,
+            5,
+            &hk,
+            "serendipity",
+            "英 /ˌserənˈdɪpəti/ · 美 /ˌserənˈdɪpəti/".into(),
+        );
+        assert!(matches!(
+            &state.lock().unwrap().status,
+            TranslationStatus::Success(r)
+                if r.phonetic.as_deref() == Some("英 /ˌserənˈdɪpəti/ · 美 /ˌserənˈdɪpəti/")
+        ));
+        let reloaded = cache.get(&req, "microsoft").unwrap();
+        assert_eq!(
+            reloaded.phonetic.as_deref(),
+            Some("英 /ˌserənˈdɪpəti/ · 美 /ˌserənˈdɪpəti/")
+        );
     }
 }

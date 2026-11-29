@@ -1,7 +1,7 @@
 use crate::cache::HistoryEntry;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
 use crate::models::{PromptPreset, TranslationResult};
-use crate::tts::Accent;
+use crate::tts::{Accent, TtsVoice};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -46,7 +46,7 @@ pub enum GuiCommand {
     },
     PlayTts {
         text: String,
-        accent: Accent,
+        voice: TtsVoice,
     },
     SaveConfig(AppConfig),
     SetSelectionMode(SelectionMode),
@@ -474,6 +474,10 @@ impl SharedPopupState {
     }
 
     pub fn play_tts(&self, text: &str, accent: Accent) {
+        self.play_tts_voice(text, accent.into());
+    }
+
+    pub fn play_tts_voice(&self, text: &str, voice: TtsVoice) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -481,7 +485,7 @@ impl SharedPopupState {
         if let Some(ref tx) = self.tx_command {
             let _ = tx.send(GuiCommand::PlayTts {
                 text: trimmed.to_string(),
-                accent,
+                voice,
             });
         }
     }
