@@ -29,18 +29,20 @@ src/
     ├── state.rs               # SharedPopupState、GuiCommand 与 Pin 几何状态机
     ├── popup.rs               # PopupApp 骨架、eframe::App::logic、PostRenderOps 与几何校验/路由
     ├── fonts.rs               # CJK 字体探测与 skrifa charmap 字形校验
-    ├── views/                 # 纯 egui 视图层（严禁直接引入平台 API）
+    ├── views/                 # 纯 egui 视图层（严禁直接引入平台 API、ksni 或 rusqlite）
     │   ├── mod.rs             # 主题、通用控件、HeaderBar 与测试辅助
     │   ├── translator.rs      # 主翻译双栏/纯译文视图与布局测试
+    │   ├── history.rs         # 本地翻译历史与收藏视图及布局测试
     │   └── settings.rs        # 设置页视图与布局测试
     └── platform/              # 原生窗口与托盘隔离层
-        ├── mod.rs             # WindowMoveRequest<H>、ScreenMetrics 及跨平台统一外观函数
+        ├── mod.rs             # WindowMoveRequest<H>、ScreenMetrics、TrayCallbacks 及跨平台统一外观函数
         ├── x11_window.rs      # #[cfg(target_os = "linux")] X11 窗口控制实现
         ├── win32_window.rs    # #[cfg(windows)] Win32 窗口/DPI/显示器/坐标辅助
+        ├── tray_linux.rs      # #[cfg(target_os = "linux")] Linux SNI 系统托盘（ksni + png）
         └── tray_win32.rs      # #[cfg(windows)] Windows 原生系统托盘
 ```
 
-- **视图层平台零依赖**：`src/gui/views/` 严禁引用 `x11rb`、`windows` crate，严禁出现 `#[cfg(windows)]` 或 `#[cfg(target_os = "linux")]` 窗口句柄分支；所有原生窗口/托盘调用统一收口于 `src/gui/platform/`。
+- **视图层平台零依赖**：`src/gui/views/` 严禁引用 `x11rb`、`windows` crate、`ksni`、`rusqlite`，严禁出现 `#[cfg(windows)]` 或 `#[cfg(target_os = "linux")]` 窗口句柄分支；所有原生窗口/托盘调用统一收口于 `src/gui/platform/`，所有 SQLite 读写经 `GuiCommand` 与 `controller.rs` 调度。
 - **非现行归档**：`revision-0.5.5/`、`verification-0.5.5/` 为本地历史归档（已 `.gitignore`），非现行源码。
 
 ## 3. 构建与验证命令
@@ -58,8 +60,10 @@ src/
 - **跨平台条件编译**：`.github/workflows/ci.yml` 会同时检查并构建 `ubuntu-24.04` 与 `windows-latest`，平台隔离宏统一使用 `#[cfg(target_os = "linux")]` 与 `#[cfg(windows)]` / `#[cfg(not(windows))]`；Linux 在 Wayland 会话下仍依赖 X11/XWayland 完成选区、热键与窗口定位。
 - **界面与选区红线**：服务商与密钥配置留在设置页，不放回主界面；选区长度按 Unicode 字符数（`chars().count()`）计算；X11 窗口按本进程窗口 ID 绑定，避免按窗口标题误匹配。
 - **数据与安全红线**：
-  - `config.json` 在 Unix 下保持 `0o600` 权限，解析失败时自动备份 `.json.bak` 且不覆盖原文件，`AppConfig` 新增字段必须使用 `#[serde(default)]`。
-  - `cache.db` 表结构（`translation_cache`）与 SHA-256 哈希规则保持向后兼容，开启 WAL 模式。
+  - `config.json` 在 Unix 下保持 `0o600` 权限，解析失败时自动备份 `.json.bak` 且不覆盖原文件，`AppConfig` / `ProviderConfig` 新增字段必须使用 `#[serde(default)]`。
+  - `cache.db` 使用 `PRAGMA user_version` 进行事务化 Schema 迁移（`0 -> 1` 幂等追加 `is_favorite` 与历史索引），保持 `hash_key` 规则向后兼容并开启 WAL 模式；`put()` 使用 `ON CONFLICT(hash_key) DO UPDATE` 严禁抹除 `is_favorite` 与 `created_at`。
+  - SSE 流式输出不变量：`OpenAICompatibleTranslator` 使用 `connect_timeout` + `read_timeout` 与字节级 `SseLineDecoder`（先按 `b'\n'` 切行再 UTF-8 解码）；仅当流完整结束且满足 `is_latest` 时才写入 `cache.db`，被取消或异常中断的半截内容绝不落库。
+  - Linux SNI 系统托盘：基于 `ksni` + `png` 纯 Rust 实现，不阻塞 GUI 主线程，在缺少 D-Bus / `StatusNotifierWatcher` 时降级日志并继续运行。
   - TTS 发音：Linux 下 `gst-launch-1.0` 走 stdin 内存管道，其余播放器（`pw-play` / `paplay` / `mpv`）使用 `/dev/shm` 临时文件播完即删；Windows 端使用 `%TEMP%` 临时文件经 `mciSendStringW` 播放后删除。
 
 ## 5. 语义化版本规范（SemVer `MAJOR.MINOR.PATCH`）

@@ -1,7 +1,7 @@
 use eframe::egui;
 
 use crate::config::{AppConfig, ProviderConfig, SelectionMode};
-use crate::gui::state::{GuiCommand, SharedPopupState};
+use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 use crate::gui::views::{
     mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button, theme,
 };
@@ -85,7 +85,7 @@ pub(crate) fn render_settings_view(
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if text_button(ui, "返回", false).clicked() {
-                                lock.show_settings = false;
+                                lock.active_view = ActiveView::Translator;
                             }
                         });
                     });
@@ -204,6 +204,13 @@ pub(crate) fn render_settings_view(
                         );
                     });
 
+                    if lock.settings_provider != "microsoft" {
+                        ui.horizontal(|ui| {
+                            setting_label(ui, "流式");
+                            ui.checkbox(&mut lock.settings_stream, "启用流式输出 (SSE)");
+                        });
+                    }
+
                     ui.add_space(6.0);
 
                     // 底部操作按钮
@@ -234,6 +241,7 @@ pub(crate) fn render_settings_view(
                                 model: lock.settings_model.clone(),
                                 timeout_seconds: 10.0,
                                 system_prompt: "You are a professional translator.".into(),
+                                stream: lock.settings_stream,
                             };
                             lock.test_feedback = Some((true, "正在连接测试中...".into()));
                             if let Some(ref tx) = lock.tx_command {
@@ -268,6 +276,7 @@ pub(crate) fn render_settings_view(
                                 p_cfg.api_key = lock.settings_api_key.clone();
                                 p_cfg.base_url = lock.settings_base_url.clone();
                                 p_cfg.model = lock.settings_model.clone();
+                                p_cfg.stream = lock.settings_stream;
                                 config.providers.insert(p_name, p_cfg);
 
                                 // 同步更新快捷键配置
@@ -315,13 +324,13 @@ pub(crate) fn render_settings_view(
 mod tests {
     use eframe::egui;
 
-    use crate::gui::state::TranslationStatus;
+    use crate::gui::state::{ActiveView, TranslationStatus};
     use crate::gui::views::test_support::{render, texts};
 
     #[test]
     fn settings_with_long_feedback_scrolls_inside_compact_window() {
         let size = egui::vec2(380.0, 220.0);
-        let (output, used) = render(size, TranslationStatus::Idle, true, 0.33, false);
+        let (output, used) = render(size, TranslationStatus::Idle, ActiveView::Settings, 0.33, false);
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
         assert!(bounds.contains_rect(used), "{used:?}");
         for label in ["设置", "返回", "微软翻译"] {

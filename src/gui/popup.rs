@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::platform::{self, WindowMoveRequest};
-use super::state::SharedPopupState;
+use super::state::{ActiveView, SharedPopupState};
 use super::views::{
-    self, render_header_bar, settings::render_settings_view, theme,
+    self, history::render_history_view, render_header_bar, settings::render_settings_view, theme,
     translator::render_translator_view,
 };
 use crate::config::AppConfig;
@@ -277,7 +277,7 @@ impl PopupApp {
         if self.was_focused
             && !focused
             && !lock.is_pinned
-            && !lock.show_settings
+            && lock.active_view == ActiveView::Translator
             && !lock.is_popup_open_in_ui
             && lock
                 .last_shown_at
@@ -362,9 +362,16 @@ impl PopupApp {
                 }
                 self.handle_header_drag(ui, lock, &mut ops, &header);
 
-                if lock.show_settings {
-                    render_settings_view(ui, lock, &mut self.config, &mut self.show_key_plain);
-                    return;
+                match lock.active_view {
+                    ActiveView::Settings => {
+                        render_settings_view(ui, lock, &mut self.config, &mut self.show_key_plain);
+                        return;
+                    }
+                    ActiveView::History => {
+                        render_history_view(ui, lock);
+                        return;
+                    }
+                    ActiveView::Translator => {}
                 }
 
                 if render_translator_view(

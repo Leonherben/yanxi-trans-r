@@ -1,6 +1,6 @@
 [package]
 name = "yanxi-trans-r"
-version = "0.5.12"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["LeonHerben <herberten16@gmail.com>"]
@@ -29,6 +29,8 @@ tokio = { version = "1.43.0", features = ["full"] }
 winresource = "0.1.34"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+png = "0.18"
 x11rb = { version = "0.14.0", features = ["all-extensions"] }
 
 [target.'cfg(windows)'.dependencies]

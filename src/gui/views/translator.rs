@@ -3,8 +3,10 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::config::AppConfig;
-use crate::gui::state::{SharedPopupState, TranslationStatus};
-use crate::gui::views::{footer_row, pane_footer_rect, record_control, text_button, theme};
+use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
+use crate::gui::views::{
+    footer_row, footer_star_button, pane_footer_rect, record_control, text_button, theme,
+};
 use crate::tts::{Accent, has_english_text};
 
 pub(crate) fn render_translator_view(
@@ -184,6 +186,23 @@ pub(crate) fn render_translator_view(
                         });
                         ui.ctx().request_repaint_after(Duration::from_millis(80));
                     }
+                    TranslationStatus::Streaming { partial_text, .. } => {
+                        if !partial_text.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(partial_text)
+                                        .size(theme::FS_TRANS)
+                                        .color(theme::INK),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(theme::SUB, "生成中…");
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    }
                     TranslationStatus::Success(result) => {
                         ui.add(
                             egui::Label::new(
@@ -222,6 +241,7 @@ pub(crate) fn render_translator_view(
                     TranslationStatus::Success(result) if result.from_cache => "缓存".into(),
                     TranslationStatus::Success(result) => format!("{:.0} ms", result.latency_ms),
                     TranslationStatus::Loading { .. } => "翻译中".into(),
+                    TranslationStatus::Streaming { .. } => "生成中".into(),
                     TranslationStatus::Error { .. } => "失败".into(),
                     TranslationStatus::Idle => "就绪".into(),
                 };
@@ -238,6 +258,9 @@ pub(crate) fn render_translator_view(
                     {
                         let text = match &status {
                             TranslationStatus::Success(result) => result.translated_text.clone(),
+                            TranslationStatus::Streaming { partial_text, .. } => {
+                                partial_text.clone()
+                            }
                             _ => lock.edit_text.clone(),
                         };
                         if !text.is_empty() {
@@ -249,6 +272,13 @@ pub(crate) fn render_translator_view(
                         }
                     }
                     if let TranslationStatus::Success(result) = &status {
+                        if let Some(hash_key) = lock.current_hash_key.clone() {
+                            if footer_star_button(ui, lock.current_is_favorite).clicked() {
+                                if let Some(ref tx) = lock.tx_command {
+                                    let _ = tx.send(GuiCommand::ToggleFavorite { hash_key });
+                                }
+                            }
+                        }
                         if has_english_text(&result.translated_text) {
                             if text_button(ui, "US", false).on_hover_text("美音").clicked() {
                                 lock.play_tts(&result.translated_text, Accent::Us);
@@ -273,7 +303,7 @@ mod tests {
     use eframe::egui;
 
     use crate::config::AppConfig;
-    use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
+    use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
     use crate::gui::views::test_support::{
         click_control, control_rect, interaction_frame, interactive_app, render, texts,
     };
@@ -539,7 +569,7 @@ mod tests {
         let output = interaction_frame(&mut app, &ctx, vec![]);
         let header_y = control_rect(&ctx, "source").center().y;
         for name in [
-            "source", "swap", "target", "pin", "settings", "close", "drag",
+            "source", "swap", "target", "pin", "history", "settings", "close", "drag",
         ] {
             let rect = control_rect(&ctx, name);
             assert!(
@@ -550,7 +580,7 @@ mod tests {
         }
         let drag = control_rect(&ctx, "drag");
         assert!(drag.width() >= 24.0);
-        for name in ["source", "swap", "target", "pin", "settings", "close"] {
+        for name in ["source", "swap", "target", "pin", "history", "settings", "close"] {
             assert!(
                 !drag.intersects(control_rect(&ctx, name)),
                 "drag overlaps {name}"
@@ -605,7 +635,8 @@ mod tests {
                         provider: "PROVIDER_MUST_STAY_IN_SETTINGS".into(),
                         ..TranslationResult::error("source", "unused", "microsoft")
                     });
-                    let (output, used) = render(size, status, false, ratio, collapsed);
+                    let (output, used) =
+                        render(size, status, ActiveView::Translator, ratio, collapsed);
                     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
                     assert!(
                         bounds.contains_rect(used),
@@ -648,7 +679,7 @@ mod tests {
                 original_text: "source".into(),
                 message: "Long error message ".repeat(200),
             },
-            false,
+            ActiveView::Translator,
             0.33,
             false,
         );

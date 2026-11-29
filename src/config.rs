@@ -12,6 +12,12 @@ pub struct ProviderConfig {
     pub model: String,
     pub timeout_seconds: f64,
     pub system_prompt: String,
+    #[serde(default = "default_stream_enabled")]
+    pub stream: bool,
+}
+
+fn default_stream_enabled() -> bool {
+    true
 }
 
 impl Default for ProviderConfig {
@@ -24,6 +30,7 @@ impl Default for ProviderConfig {
             model: "".into(),
             timeout_seconds: 10.0,
             system_prompt: "You are a professional, accurate translator. Translate the input text naturally into the requested target language. Output ONLY the translated result without any quotes, conversational filler, or commentary.".into(),
+            stream: default_stream_enabled(),
         }
     }
 }
@@ -152,6 +159,7 @@ impl Default for AppConfig {
                 model: "".into(),
                 timeout_seconds: 8.0,
                 system_prompt: "".into(),
+                stream: false,
             },
         );
 
@@ -166,6 +174,7 @@ impl Default for AppConfig {
                 model: "deepseek-chat".into(),
                 timeout_seconds: 15.0,
                 system_prompt: "You are a professional translator. Translate into the target language naturally, concisely and accurately without any markdown wrappers or quotes.".into(),
+                stream: true,
             },
         );
 
@@ -180,6 +189,7 @@ impl Default for AppConfig {
                 model: "gpt-4o-mini".into(),
                 timeout_seconds: 15.0,
                 system_prompt: "You are a professional translator. Translate into the target language accurately and concisely.".into(),
+                stream: true,
             },
         );
 
@@ -195,6 +205,7 @@ impl Default for AppConfig {
                 timeout_seconds: 15.0,
                 system_prompt:
                     "You are a professional translator. Translate naturally and concisely.".into(),
+                stream: true,
             },
         );
 
@@ -210,6 +221,7 @@ impl Default for AppConfig {
                 timeout_seconds: 20.0,
                 system_prompt:
                     "You are a professional translator. Translate naturally and concisely.".into(),
+                stream: true,
             },
         );
 
@@ -358,5 +370,20 @@ mod ui_compatibility_tests {
         assert!(loaded.ui.pinned);
         assert_eq!(loaded.ui.pinned_pos, Some((120.0, 240.0)));
         assert_eq!(loaded.ui.pinned_size, Some((520.0, 360.0)));
+    }
+
+    #[test]
+    fn legacy_provider_config_defaults_stream_to_true() {
+        let legacy_json = serde_json::json!({
+            "name": "deepseek",
+            "provider_type": "openai_compatible",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "sk-test",
+            "model": "deepseek-chat",
+            "timeout_seconds": 15.0,
+            "system_prompt": "Translate"
+        });
+        let parsed: ProviderConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed.stream);
     }
 }

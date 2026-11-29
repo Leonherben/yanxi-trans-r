@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::cache::SQLiteCache;
 use crate::config::{AppConfig, SelectionMode};
 use crate::gui::platform;
-use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
+use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
 use crate::selection::SelectionEvent;
 use crate::translator::create_translator;
@@ -21,18 +21,24 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Op
     let now = std::time::Instant::now();
     match selection {
         Some(text) => match crate::selection::validate_selection_text(text) {
-            Ok(clean) if state.is_visible && clean == state.edit_text && !state.show_settings => {
+            Ok(clean)
+                if state.is_visible
+                    && clean == state.edit_text
+                    && state.active_view == ActiveView::Translator =>
+            {
                 state.hide_explicit();
             }
             Ok(clean) => {
                 state.mark_shown(now);
-                state.show_settings = false;
+                state.active_view = ActiveView::Translator;
                 state.edit_text = clean.clone();
                 state.trigger_translate(&clean);
             }
             Err(message) => {
                 state.mark_shown(now);
-                state.show_settings = false;
+                state.active_view = ActiveView::Translator;
+                state.current_hash_key = None;
+                state.current_is_favorite = false;
                 state.status = TranslationStatus::Error {
                     original_text: String::new(),
                     message,
@@ -56,9 +62,10 @@ pub(crate) async fn handle_worker_events(
     state: Arc<Mutex<SharedPopupState>>,
     mut config: AppConfig,
     cache: SQLiteCache,
+    tray_handle: Option<platform::TrayHandle>,
 ) {
     let mut next_request_id: u64 = 0;
-    let mut latest_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
 
     loop {
         tokio::select! {
@@ -148,6 +155,8 @@ pub(crate) async fn handle_worker_events(
                             lock.pending_win32_show = Some(false);
                             lock.mark_shown(std::time::Instant::now());
                             lock.edit_text = text.clone();
+                            lock.current_hash_key = None;
+                            lock.current_is_favorite = false;
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
@@ -187,31 +196,21 @@ pub(crate) async fn handle_worker_events(
 
                         next_request_id += 1;
                         let req_id = next_request_id;
-                        if let Ok(mut lock) = state.lock() {
-                            lock.request_seq = req_id;
-                            lock.request_repaint();
-                        }
-                        if let Some(handle) = latest_handle.take() {
+                        if let Some(handle) = active_translation_abort.take() {
                             handle.abort();
                         }
-                        let state_task = Arc::clone(&state);
-                        let cache_task = cache.clone();
-                        let config_task = config.clone();
-                        latest_handle = Some(tokio::spawn(async move {
-                            perform_translation(
-                                TranslationJob {
-                                    text,
-                                    source_lang,
-                                    target_lang,
-                                    provider_name,
-                                    request_id: req_id,
-                                },
-                                config_task,
-                                cache_task,
-                                state_task,
-                            )
-                            .await;
-                        }));
+                        active_translation_abort = Some(spawn_translation_task(
+                            TranslationJob {
+                                text,
+                                source_lang,
+                                target_lang,
+                                provider_name,
+                                request_id: req_id,
+                            },
+                            &config,
+                            &cache,
+                            &state,
+                        ));
                     }
                     SelectionEvent::Cleared { .. } => {
                         // 选区取消时不粗暴关闭悬浮窗，保留窗口供用户查阅译文、发音及复制。
@@ -219,7 +218,9 @@ pub(crate) async fn handle_worker_events(
                     SelectionEvent::OutsideClick { pos } => {
                         let (should_check, mode, x11_win, win32_hwnd) = match state.lock() {
                             Ok(lock) => (
-                                lock.is_visible && !lock.is_pinned && !lock.show_settings,
+                                lock.is_visible
+                                    && !lock.is_pinned
+                                    && lock.active_view == ActiveView::Translator,
                                 lock.selection_mode,
                                 lock.x11_window,
                                 lock.win32_hwnd,
@@ -265,31 +266,21 @@ pub(crate) async fn handle_worker_events(
                         println!("[Yanxi] 交互翻译请求: \"{}\" -> [{} ({})]", text, provider, target_lang);
                         next_request_id += 1;
                         let req_id = next_request_id;
-                        if let Ok(mut lock) = state.lock() {
-                            lock.request_seq = req_id;
-                            lock.request_repaint();
-                        }
-                        if let Some(handle) = latest_handle.take() {
+                        if let Some(handle) = active_translation_abort.take() {
                             handle.abort();
                         }
-                        let state_task = Arc::clone(&state);
-                        let cache_task = cache.clone();
-                        let config_task = config.clone();
-                        latest_handle = Some(tokio::spawn(async move {
-                            perform_translation(
-                                TranslationJob {
-                                    text,
-                                    source_lang,
-                                    target_lang,
-                                    provider_name: provider,
-                                    request_id: req_id,
-                                },
-                                config_task,
-                                cache_task,
-                                state_task,
-                            )
-                            .await;
-                        }));
+                        active_translation_abort = Some(spawn_translation_task(
+                            TranslationJob {
+                                text,
+                                source_lang,
+                                target_lang,
+                                provider_name: provider,
+                                request_id: req_id,
+                            },
+                            &config,
+                            &cache,
+                            &state,
+                        ));
                     }
                     GuiCommand::TestProvider { provider_name, provider_config } => {
                         println!("[Yanxi] 连通性测试: [{}]", provider_name);
@@ -318,8 +309,56 @@ pub(crate) async fn handle_worker_events(
                     }
                     GuiCommand::SaveConfig(new_cfg) => {
                         let _ = new_cfg.save();
+                        platform::update_tray_mode(
+                            tray_handle.as_ref(),
+                            new_cfg.selection.get_mode(),
+                        );
                         config = new_cfg;
                         println!("[Yanxi] 💾 配置已成功保存至磁盘");
+                    }
+                    GuiCommand::SetSelectionMode(mode) => {
+                        config.selection.set_mode(mode);
+                        let _ = config.save();
+                        if let Ok(mut lock) = state.lock() {
+                            lock.selection_mode = mode;
+                            lock.request_repaint();
+                        }
+                        platform::update_tray_mode(tray_handle.as_ref(), mode);
+                    }
+                    GuiCommand::OpenSettings => {
+                        if let Ok(mut lock) = state.lock() {
+                            lock.mark_shown(std::time::Instant::now());
+                            lock.active_view = ActiveView::Settings;
+                            lock.confirm_clear_history = false;
+                            let active_p = lock.active_provider.clone();
+                            lock.load_provider_settings(&config, &active_p);
+                            lock.pending_win32_show = Some(true);
+                            lock.request_repaint();
+                        }
+                    }
+                    GuiCommand::LoadHistory {
+                        only_favorites,
+                        query,
+                    } => {
+                        let entries = cache.list_history(only_favorites, &query, 100);
+                        if let Ok(mut lock) = state.lock() {
+                            lock.history_entries = entries;
+                            lock.request_repaint();
+                        }
+                    }
+                    GuiCommand::ToggleFavorite { hash_key } => {
+                        if let Ok(new_fav) = cache.toggle_favorite(&hash_key) {
+                            reload_history_entries(&cache, &state, Some((Some(&hash_key), new_fav)));
+                        }
+                    }
+                    GuiCommand::DeleteHistoryEntry { hash_key } => {
+                        let _ = cache.delete_entry(&hash_key);
+                        reload_history_entries(&cache, &state, Some((Some(&hash_key), false)));
+                    }
+                    GuiCommand::ClearHistory { keep_favorites } => {
+                        let _ = cache.clear_history(keep_favorites);
+                        let fav_update = (!keep_favorites).then_some((None, false));
+                        reload_history_entries(&cache, &state, fav_update);
                     }
                 }
             }
@@ -354,10 +393,10 @@ pub(crate) async fn perform_translation(
         return;
     }
 
-    // 1. 本地缓存秒开
-    if let Some(cached) = cache.get(&req, &provider_name) {
+    // 1. 本地缓存秒开（直接透传真实主键与收藏状态，避免 auto 模糊命中时键漂移）
+    if let Some((cached, hash_key, is_fav)) = cache.get_entry(&req, &provider_name) {
         println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        publish_status(&state, request_id, TranslationStatus::Success(cached));
+        publish_success(&state, request_id, cached, hash_key, is_fav);
         return;
     }
 
@@ -378,7 +417,11 @@ pub(crate) async fn perform_translation(
     };
 
     let translator = create_translator(provider_cfg);
-    let outcome = translator.translate(&req).await;
+    let outcome = translator
+        .translate_stream(&req, |delta| {
+            append_streaming_delta(&state, request_id, &text, &provider_name, delta);
+        })
+        .await;
 
     if !is_latest(&state, request_id) {
         println!("[Yanxi] 丢弃过期翻译结果 (请求 #{request_id})");
@@ -386,13 +429,21 @@ pub(crate) async fn perform_translation(
     }
 
     match outcome {
-        Ok(res) if res.is_success() => {
+        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
             println!(
                 "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
                 res.latency_ms, res.translated_text
             );
-            cache.put(&res);
-            publish_status(&state, request_id, TranslationStatus::Success(res));
+            let hash_key = cache.put(&res).unwrap_or_else(|| {
+                SQLiteCache::compute_hash(
+                    &res.original_text,
+                    &res.source_lang,
+                    &res.target_lang,
+                    &res.provider,
+                )
+            });
+            let is_fav = cache.is_favorite(&hash_key);
+            publish_success(&state, request_id, res, hash_key, is_fav);
         }
         Ok(res) => {
             eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
@@ -419,6 +470,75 @@ pub(crate) async fn perform_translation(
     }
 }
 
+fn spawn_translation_task(
+    job: TranslationJob,
+    config: &AppConfig,
+    cache: &SQLiteCache,
+    state: &Arc<Mutex<SharedPopupState>>,
+) -> tokio::task::AbortHandle {
+    if let Ok(mut lock) = state.lock() {
+        lock.request_seq = job.request_id;
+        lock.current_hash_key = None;
+        lock.current_is_favorite = false;
+        lock.request_repaint();
+    }
+    let state_task = Arc::clone(state);
+    let cache_task = cache.clone();
+    let config_task = config.clone();
+    tokio::spawn(async move {
+        perform_translation(job, config_task, cache_task, state_task).await;
+    })
+    .abort_handle()
+}
+
+fn append_streaming_delta(
+    state: &Arc<Mutex<SharedPopupState>>,
+    request_id: u64,
+    original_text: &str,
+    provider: &str,
+    delta: &str,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Ok(mut lock) = state.lock() {
+        if lock.request_seq == request_id {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
+            match &mut lock.status {
+                TranslationStatus::Streaming { partial_text, .. } => {
+                    partial_text.push_str(delta);
+                }
+                _ => {
+                    lock.status = TranslationStatus::Streaming {
+                        original_text: original_text.to_owned(),
+                        partial_text: delta.to_owned(),
+                        provider: provider.to_owned(),
+                    };
+                }
+            }
+            lock.request_repaint();
+        }
+    }
+}
+
+fn publish_success(
+    state: &Arc<Mutex<SharedPopupState>>,
+    request_id: u64,
+    res: crate::models::TranslationResult,
+    hash_key: String,
+    is_favorite: bool,
+) {
+    if let Ok(mut lock) = state.lock() {
+        if lock.request_seq == request_id {
+            lock.current_hash_key = Some(hash_key);
+            lock.current_is_favorite = is_favorite;
+            lock.status = TranslationStatus::Success(res);
+            lock.request_repaint();
+        }
+    }
+}
+
 fn publish_status(
     state: &Arc<Mutex<SharedPopupState>>,
     request_id: u64,
@@ -428,9 +548,35 @@ fn publish_status(
     // the state after a newer request has become active.
     if let Ok(mut lock) = state.lock() {
         if lock.request_seq == request_id {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
             lock.status = status;
             lock.request_repaint();
         }
+    }
+}
+
+fn reload_history_entries(
+    cache: &SQLiteCache,
+    state: &Arc<Mutex<SharedPopupState>>,
+    fav_update: Option<(Option<&str>, bool)>,
+) {
+    let filter = state
+        .lock()
+        .ok()
+        .map(|lock| (lock.history_only_favorites, lock.history_query.clone()));
+    let Some((only_favorites, query)) = filter else {
+        return;
+    };
+    let entries = cache.list_history(only_favorites, &query, 100);
+    if let Ok(mut lock) = state.lock() {
+        lock.history_entries = entries;
+        if let Some((target_hk, new_fav)) = fav_update {
+            if target_hk.is_none() || lock.current_hash_key.as_deref() == target_hk {
+                lock.current_is_favorite = new_fav;
+            }
+        }
+        lock.request_repaint();
     }
 }
 
