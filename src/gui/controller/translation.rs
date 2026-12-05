@@ -1,10 +1,116 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::cache::SQLiteCache;
 use crate::config::{AppConfig, provider_display_name};
+use crate::dictionary::DictionaryService;
 use crate::gui::state::{SharedPopupState, TranslationStatus};
 use crate::models::{PromptPreset, TranslationRequest};
-use crate::translator::create_translator;
+use crate::translator::{
+    EnginePool, capabilities_for_type, find_configured_llm_provider, provider_supports_llm_presets,
+};
+
+const CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
+const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct ProviderHealthState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// Lightweight per-engine circuit breaker that temporarily deprioritizes
+/// repeatedly failing or rate-limited providers during fallback routing.
+#[derive(Clone, Default)]
+pub(crate) struct ProviderHealthTracker {
+    entries: Arc<Mutex<HashMap<String, ProviderHealthState>>>,
+}
+
+impl ProviderHealthTracker {
+    pub fn record_success(&self, provider: &str) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.remove(provider);
+        }
+    }
+
+    pub fn record_failure(&self, provider: &str) {
+        self.record_failure_at(provider, Instant::now());
+    }
+
+    fn record_failure_at(&self, provider: &str, now: Instant) {
+        if let Ok(mut map) = self.entries.lock() {
+            let entry = map.entry(provider.to_string()).or_default();
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+                entry.cooldown_until = Some(now + CIRCUIT_BREAKER_COOLDOWN);
+            }
+        }
+    }
+
+    pub fn is_in_cooldown(&self, provider: &str) -> bool {
+        self.is_in_cooldown_at(provider, Instant::now())
+    }
+
+    fn is_in_cooldown_at(&self, provider: &str, now: Instant) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|map| map.get(provider).and_then(|e| e.cooldown_until))
+            .is_some_and(|until| now < until)
+    }
+}
+
+/// Persistent translation router shared across the worker lifecycle.
+/// Keeps HTTP/2 clients and provider sessions warm while routing across fallback chains.
+#[derive(Clone)]
+pub(crate) struct TranslationRouter {
+    pool: EnginePool,
+    health: ProviderHealthTracker,
+    dictionary: DictionaryService,
+}
+
+impl Default for TranslationRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TranslationRouter {
+    pub fn new() -> Self {
+        Self {
+            pool: EnginePool::new(),
+            health: ProviderHealthTracker::default(),
+            dictionary: DictionaryService::disabled(),
+        }
+    }
+
+    pub fn with_system_dictionary() -> Self {
+        Self {
+            pool: EnginePool::new(),
+            health: ProviderHealthTracker::default(),
+            dictionary: DictionaryService::system(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_dictionary(dictionary: DictionaryService) -> Self {
+        Self {
+            pool: EnginePool::new(),
+            health: ProviderHealthTracker::default(),
+            dictionary,
+        }
+    }
+
+    pub fn engine_pool(&self) -> &EnginePool {
+        &self.pool
+    }
+
+    #[cfg(test)]
+    pub fn health(&self) -> &ProviderHealthTracker {
+        &self.health
+    }
+}
 
 pub(crate) struct TranslationJob {
     pub text: String,
@@ -15,69 +121,154 @@ pub(crate) struct TranslationJob {
     pub request_id: u64,
 }
 
-async fn try_provider_translation(
-    provider_name: &str,
-    config: &AppConfig,
-    req: &TranslationRequest,
-    raw_text: &str,
-    cache: &SQLiteCache,
-    state: &Arc<Mutex<SharedPopupState>>,
+struct ExecutionContext<'a> {
+    config: &'a AppConfig,
+    cache: &'a SQLiteCache,
+    state: &'a Arc<Mutex<SharedPopupState>>,
     request_id: u64,
-) -> Result<(crate::models::TranslationResult, String, bool), String> {
-    if let Some((cached, hash_key, is_fav)) = cache.get_entry(req, provider_name) {
-        println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
-        return Ok((cached, hash_key, is_fav));
-    }
+}
 
-    let provider_cfg = config
-        .providers
-        .get(provider_name)
-        .ok_or_else(|| format!("找不到服务商 [{provider_name}] 配置"))?;
-
-    let translator = create_translator(provider_cfg);
-    let outcome = translator
-        .translate_stream(req, |delta| {
-            append_streaming_delta(state, request_id, raw_text, provider_name, delta);
-        })
-        .await;
-
-    if !is_latest(state, request_id) {
-        return Err("cancelled".into());
-    }
-
-    match outcome {
-        Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
-            println!(
-                "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
-                res.latency_ms, res.translated_text
-            );
-            let hash_key = cache.put(&res).unwrap_or_else(|| {
-                SQLiteCache::compute_hash(
-                    &res.original_text,
-                    &res.source_lang,
-                    &res.target_lang,
-                    &res.provider,
-                )
-            });
-            let is_fav = cache.is_favorite(&hash_key);
-            Ok((res, hash_key, is_fav))
+impl TranslationRouter {
+    async fn try_provider(
+        &self,
+        provider_name: &str,
+        req: &TranslationRequest,
+        raw_text: &str,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<(crate::models::TranslationResult, String, bool), String> {
+        if let Some((cached, hash_key, is_fav)) = ctx.cache.get_entry(req, provider_name) {
+            println!("[Yanxi] 本地缓存命中: \"{}\"", cached.translated_text);
+            return Ok((cached, hash_key, is_fav));
         }
-        Ok(res) => {
-            eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
-            Err(res.translated_text)
+
+        let provider_cfg = ctx
+            .config
+            .providers
+            .get(provider_name)
+            .ok_or_else(|| format!("找不到服务商 [{provider_name}] 配置"))?;
+
+        let translator = self.pool.get_or_create(provider_cfg);
+        let mut on_delta = |delta: &str| {
+            append_streaming_delta(ctx.state, ctx.request_id, raw_text, provider_name, delta);
+        };
+        let outcome = translator.translate_stream(req, &mut on_delta).await;
+
+        if !is_latest(ctx.state, ctx.request_id) {
+            return Err("cancelled".into());
         }
-        Err(e) => {
-            eprintln!("[Yanxi] 请求异常: {e}");
-            Err(e.to_string())
+
+        match outcome {
+            Ok(res) if res.is_success() && !res.translated_text.trim().is_empty() => {
+                self.health.record_success(provider_name);
+                println!(
+                    "[Yanxi] 翻译完成 [{:.0}ms]: \"{}\"",
+                    res.latency_ms, res.translated_text
+                );
+                let hash_key = ctx.cache.put(&res).unwrap_or_else(|| {
+                    SQLiteCache::compute_hash_with_preset(
+                        &res.original_text,
+                        &res.source_lang,
+                        &res.target_lang,
+                        &res.provider,
+                        res.preset,
+                    )
+                });
+                let is_fav = ctx.cache.is_favorite(&hash_key);
+                Ok((res, hash_key, is_fav))
+            }
+            Ok(res) => {
+                self.health.record_failure(provider_name);
+                eprintln!("[Yanxi] 翻译失败: {}", res.translated_text);
+                Err(res.translated_text)
+            }
+            Err(e) => {
+                self.health.record_failure(provider_name);
+                eprintln!("[Yanxi] 请求异常: {e}");
+                Err(e.to_string())
+            }
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn perform_translation(
     job: TranslationJob,
     config: AppConfig,
     cache: SQLiteCache,
     state: Arc<Mutex<SharedPopupState>>,
+) {
+    let router = TranslationRouter::new();
+    perform_translation_with_router(job, config, cache, state, router).await;
+}
+
+/// Determine whether input text is predominantly Chinese (ignoring Japanese kana / Korean Hangul
+/// and tolerating inline English code identifiers inside Chinese developer sentences).
+pub(crate) fn is_predominantly_chinese(text: &str) -> bool {
+    let mut cjk_count = 0usize;
+    let mut latin_count = 0usize;
+    for c in text.chars() {
+        if ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{ac00}'..='\u{d7af}').contains(&c) {
+            return false;
+        }
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c) {
+            cjk_count += 1;
+        } else if c.is_ascii_alphabetic() {
+            latin_count += 1;
+        }
+    }
+    cjk_count > 0 && cjk_count.saturating_mul(4) >= latin_count
+}
+
+/// Resolve the effective `(source_lang, target_lang)` pair from the text content:
+/// - Explicit Chinese/English pairs (`en <-> zh-CN` or `zh-CN <-> en`) automatically orient
+///   themselves so Chinese always translates to English and English always translates to Chinese.
+/// - Default auto pairs (`target == "auto"` or legacy `auto -> zh-CN`) also auto-route
+///   Chinese -> English (`en`) and English/other -> Chinese (`zh-CN`).
+/// - Any other explicit language pair (`ja`, `fr`, `de`, `ko`, etc.) is honored as-is.
+pub(crate) fn resolve_effective_lang_pair<'a>(
+    text: &str,
+    source_lang: &'a str,
+    target_lang: &'a str,
+) -> (&'a str, &'a str, bool) {
+    let is_explicit_zh_en = matches!(
+        (source_lang, target_lang),
+        ("en", "zh-CN") | ("zh-CN", "en")
+    );
+    if is_explicit_zh_en {
+        let (eff_src, eff_tgt) = if is_predominantly_chinese(text) {
+            ("zh-CN", "en")
+        } else {
+            ("en", "zh-CN")
+        };
+        let flipped = eff_src != source_lang || eff_tgt != target_lang;
+        return (eff_src, eff_tgt, flipped);
+    }
+
+    let use_default_bilingual = target_lang == "auto"
+        || ((source_lang == "auto" || source_lang == "zh-CN") && target_lang == "zh-CN");
+    if use_default_bilingual {
+        let eff_tgt = if is_predominantly_chinese(text) {
+            "en"
+        } else {
+            "zh-CN"
+        };
+        let eff_src = if source_lang == "zh-CN" && eff_tgt == "zh-CN" {
+            "auto"
+        } else {
+            source_lang
+        };
+        (eff_src, eff_tgt, false)
+    } else {
+        (source_lang, target_lang, false)
+    }
+}
+
+pub(crate) async fn perform_translation_with_router(
+    job: TranslationJob,
+    config: AppConfig,
+    cache: SQLiteCache,
+    state: Arc<Mutex<SharedPopupState>>,
+    router: TranslationRouter,
 ) {
     let TranslationJob {
         text,
@@ -87,34 +278,133 @@ pub(crate) async fn perform_translation(
         preset,
         request_id,
     } = job;
-    let effective_target = if (source_lang == "auto" || source_lang == "zh-CN")
-        && target_lang == "zh-CN"
-        && text.chars().any(|c| ('\u{4e00}'..='\u{9fa5}').contains(&c))
+    let (effective_source, effective_target, flipped_zh_en) =
+        resolve_effective_lang_pair(&text, &source_lang, &target_lang);
+
+    if flipped_zh_en {
+        if let Ok(mut lock) = state.lock() {
+            if lock.request_seq == request_id {
+                lock.source_lang = effective_source.to_string();
+                lock.target_lang = effective_target.to_string();
+                lock.request_repaint();
+            }
+        }
+    }
+
+    // If the user switched to an LLM scenario (Development/Academic/Polish/Explain) while the
+    // active provider is a non-LLM engine (Microsoft/DeepL), auto-route to a configured LLM if
+    // available; otherwise run standard translation with a clear non-blocking notice.
+    let mut effective_provider = provider_name;
+    let mut effective_preset = preset;
+    let mut initial_notice: Option<String> = None;
+
+    if preset.requires_llm() && !provider_supports_llm_presets(&config.providers, &effective_provider)
     {
-        "en"
-    } else {
-        target_lang.as_str()
-    };
-    let req = TranslationRequest::with_langs(&text, &source_lang, effective_target)
-        .with_preset(preset);
+        if let Some(llm_id) = find_configured_llm_provider(&config.providers) {
+            initial_notice = Some(format!(
+                "已自动使用 {} 执行「{}」场景",
+                provider_display_name(&llm_id),
+                preset.label()
+            ));
+            effective_provider = llm_id;
+        } else {
+            initial_notice = Some(format!(
+                "「{}」场景需要大模型，当前使用{}输出（设置页可配置 DeepSeek / OpenAI / Claude）",
+                preset.label(),
+                provider_display_name(&effective_provider)
+            ));
+            effective_preset = PromptPreset::Translate;
+        }
+    }
+
+    let req = TranslationRequest::with_langs(&text, effective_source, effective_target)
+        .with_preset(effective_preset);
 
     if !is_latest(&state, request_id) {
         return;
     }
 
-    let primary_err = match try_provider_translation(
-        &provider_name,
-        &config,
-        &req,
-        &text,
-        &cache,
-        &state,
+    // Single English word -> Chinese in standard Translate mode:
+    // use the hybrid offline/online dictionary for multi-sense definitions + IPA.
+    let should_use_dictionary = config.enable_word_dictionary
+        && router.dictionary.is_enabled()
+        && effective_preset == PromptPreset::Translate
+        && matches!(effective_target, "zh-CN" | "zh-TW")
+        && crate::phonetic::normalize_english_word(&text).is_some();
+
+    if should_use_dictionary {
+        if let Some((cached, hash_key, is_fav)) = cache.get_entry(&req, "dictionary") {
+            println!("[Yanxi Dict] 本地缓存命中: \"{}\"", cached.original_text);
+            finish_translation_success(
+                &state,
+                &cache,
+                request_id,
+                cached,
+                hash_key,
+                is_fav,
+                None,
+            );
+            return;
+        }
+        if let Some((entry, latency_ms)) = router.dictionary.lookup_english_word(&text, true).await
+        {
+            if !is_latest(&state, request_id) {
+                return;
+            }
+            println!(
+                "[Yanxi Dict] 词典命中 [{} {:.1}ms]: \"{}\"",
+                entry.source, latency_ms, entry.word
+            );
+            let res = entry.into_translation_result(
+                &text,
+                effective_source,
+                effective_target,
+                latency_ms,
+            );
+            let hash_key = cache.put(&res).unwrap_or_else(|| {
+                SQLiteCache::compute_hash_with_preset(
+                    &res.original_text,
+                    &res.source_lang,
+                    &res.target_lang,
+                    &res.provider,
+                    res.preset,
+                )
+            });
+            let is_fav = cache.is_favorite(&hash_key);
+            finish_translation_success(
+                &state,
+                &cache,
+                request_id,
+                res,
+                hash_key,
+                is_fav,
+                None,
+            );
+            return;
+        }
+    }
+
+    let exec_ctx = ExecutionContext {
+        config: &config,
+        cache: &cache,
+        state: &state,
         request_id,
-    )
-    .await
+    };
+
+    let primary_err = match router
+        .try_provider(&effective_provider, &req, &text, &exec_ctx)
+        .await
     {
         Ok((res, hash_key, is_fav)) => {
-            finish_translation_success(&state, &cache, request_id, res, hash_key, is_fav, None);
+            finish_translation_success(
+                &state,
+                &cache,
+                request_id,
+                res,
+                hash_key,
+                is_fav,
+                initial_notice,
+            );
             return;
         }
         Err(err) => {
@@ -126,78 +416,76 @@ pub(crate) async fn perform_translation(
         }
     };
 
-    if let Some(ref fb_name) = config.fallback_provider {
-        if fb_name != &provider_name {
-            if let Some(fb_cfg) = config.providers.get(fb_name) {
-                let block_microsoft_fallback =
-                    req.preset.requires_llm() && fb_cfg.provider_type == "microsoft";
-                if block_microsoft_fallback {
-                    eprintln!(
-                        "[Yanxi] 当前为 [{}] 场景，跳过回退至标准翻译引擎 [{fb_name}]",
-                        req.preset.label()
-                    );
-                } else {
-                    eprintln!(
-                        "[Yanxi] 主引擎 [{provider_name}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
-                    );
-                    match try_provider_translation(
-                        fb_name,
-                        &config,
-                        &req,
-                        &text,
-                        &cache,
-                        &state,
-                        request_id,
-                    )
-                    .await
-                    {
-                        Ok((res, hash_key, is_fav)) => {
-                            let notice = format!(
-                                "{} 失败，已自动回退至 {}",
-                                provider_display_name(&provider_name),
-                                provider_display_name(fb_name),
-                            );
-                            finish_translation_success(
-                                &state,
-                                &cache,
-                                request_id,
-                                res,
-                                hash_key,
-                                is_fav,
-                                Some(notice),
-                            );
-                            return;
-                        }
-                        Err(fb_err) => {
-                            if !is_latest(&state, request_id) {
-                                println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
-                                return;
-                            }
-                            publish_status(
-                                &state,
-                                request_id,
-                                TranslationStatus::Error {
-                                    original_text: text,
-                                    message: format!(
-                                        "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
-                                        provider_display_name(fb_name)
-                                    ),
-                                },
-                            );
-                            return;
-                        }
-                    }
+    // Build capability-filtered fallback candidates, preferring healthy engines before cooled-down ones.
+    let mut eligible_fallbacks: Vec<String> = config
+        .fallback_chain_for(&effective_provider)
+        .into_iter()
+        .filter(|fb_name| {
+            let Some(fb_cfg) = config.providers.get(fb_name) else {
+                return false;
+            };
+            let caps = capabilities_for_type(&fb_cfg.provider_type);
+            if req.preset.requires_llm() && !caps.llm_presets {
+                eprintln!(
+                    "[Yanxi] 当前为 [{}] 场景，跳过回退至非大模型引擎 [{fb_name}]",
+                    req.preset.label()
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    // Order healthy fallback providers ahead of those currently in circuit-breaker cooldown.
+    eligible_fallbacks.sort_by_key(|name| router.health.is_in_cooldown(name));
+
+    let mut last_fb_error: Option<(String, String)> = None;
+    for fb_name in eligible_fallbacks {
+        eprintln!(
+            "[Yanxi] 主引擎 [{effective_provider}] 失败，尝试自动回退至 [{fb_name}]: {primary_err}"
+        );
+        match router.try_provider(&fb_name, &req, &text, &exec_ctx).await {
+            Ok((res, hash_key, is_fav)) => {
+                let notice = format!(
+                    "{} 失败，已自动回退至 {}",
+                    provider_display_name(&effective_provider),
+                    provider_display_name(&fb_name),
+                );
+                finish_translation_success(
+                    &state,
+                    &cache,
+                    request_id,
+                    res,
+                    hash_key,
+                    is_fav,
+                    Some(notice),
+                );
+                return;
+            }
+            Err(fb_err) => {
+                if !is_latest(&state, request_id) {
+                    println!("[Yanxi] 丢弃过期回退结果 (请求 #{request_id})");
+                    return;
                 }
+                last_fb_error = Some((fb_name, fb_err));
             }
         }
     }
+
+    let final_message = match last_fb_error {
+        Some((fb_name, fb_err)) => format!(
+            "{primary_err}（自动回退至 {} 亦失败：{fb_err}）",
+            provider_display_name(&fb_name)
+        ),
+        None => primary_err,
+    };
 
     publish_status(
         &state,
         request_id,
         TranslationStatus::Error {
             original_text: text,
-            message: primary_err,
+            message: final_message,
         },
     );
 }
@@ -207,6 +495,7 @@ pub(super) fn spawn_translation_task(
     config: &AppConfig,
     cache: &SQLiteCache,
     state: &Arc<Mutex<SharedPopupState>>,
+    router: &TranslationRouter,
 ) -> tokio::task::AbortHandle {
     if let Ok(mut lock) = state.lock() {
         lock.request_seq = job.request_id;
@@ -218,8 +507,10 @@ pub(super) fn spawn_translation_task(
     let state_task = Arc::clone(state);
     let cache_task = cache.clone();
     let config_task = config.clone();
+    let router_task = router.clone();
     tokio::spawn(async move {
-        perform_translation(job, config_task, cache_task, state_task).await;
+        perform_translation_with_router(job, config_task, cache_task, state_task, router_task)
+            .await;
     })
     .abort_handle()
 }
@@ -402,7 +693,7 @@ mod tests {
         assert!(state.is_visible);
         assert!(state.edit_text.is_empty());
         assert!(rx.try_recv().is_err());
-        apply_hotkey_selection(&mut state, Some(&"中".repeat(3001)));
+        apply_hotkey_selection(&mut state, Some(&"中".repeat(crate::selection::MAX_SELECTION_CHARS + 1)));
         assert!(matches!(state.status, TranslationStatus::Error { .. }));
         assert!(rx.try_recv().is_err());
     }
@@ -690,5 +981,362 @@ mod tests {
             reloaded.phonetic.as_deref(),
             Some("英 /ˌserənˈdɪpəti/ · 美 /ˌserənˈdɪpəti/")
         );
+    }
+
+    #[test]
+    fn health_tracker_triggers_cooldown_after_threshold_and_resets_on_success() {
+        let tracker = ProviderHealthTracker::default();
+        let t0 = Instant::now();
+        assert!(!tracker.is_in_cooldown_at("deepseek", t0));
+
+        tracker.record_failure_at("deepseek", t0);
+        assert!(!tracker.is_in_cooldown_at("deepseek", t0));
+
+        tracker.record_failure_at("deepseek", t0);
+        assert!(tracker.is_in_cooldown_at("deepseek", t0 + Duration::from_secs(1)));
+        assert!(!tracker.is_in_cooldown_at("deepseek", t0 + CIRCUIT_BREAKER_COOLDOWN + Duration::from_secs(1)));
+
+        tracker.record_success("deepseek");
+        assert!(!tracker.is_in_cooldown_at("deepseek", t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn router_prefers_healthy_fallback_over_cooled_down_engine_in_chain() {
+        use crate::config::ProviderConfig;
+        use rusqlite::Connection;
+
+        let fail_url = spawn_mock_http_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let ok_url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"健康回退译文"}}]}"#,
+        );
+
+        let mut config = AppConfig {
+            active_provider: "deepseek".into(),
+            fallback_provider: Some("openai".into()),
+            fallback_providers: vec!["custom".into()],
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                name: "deepseek".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: fail_url,
+                api_key: "sk-fail".into(),
+                model: "m1".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+        config.providers.insert(
+            "openai".into(),
+            ProviderConfig {
+                name: "openai".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: "sk-down".into(),
+                model: "m-down".into(),
+                timeout_seconds: 1.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+        config.providers.insert(
+            "custom".into(),
+            ProviderConfig {
+                name: "custom".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: ok_url,
+                api_key: "sk-ok".into(),
+                model: "m2".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+
+        let router = TranslationRouter::new();
+        // Mark `openai` as unhealthy so router prioritizes `custom` first.
+        router.health().record_failure("openai");
+        router.health().record_failure("openai");
+        assert!(router.health().is_in_cooldown("openai"));
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        state.lock().unwrap().request_seq = 1;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(perform_translation_with_router(
+            TranslationJob {
+                text: "resilient".into(),
+                source_lang: "en".into(),
+                target_lang: "zh-CN".into(),
+                provider_name: "deepseek".into(),
+                preset: PromptPreset::Translate,
+                request_id: 1,
+            },
+            config,
+            cache,
+            Arc::clone(&state),
+            router,
+        ));
+
+        let locked = state.lock().unwrap();
+        assert!(matches!(
+            &locked.status,
+            TranslationStatus::Success(res)
+                if res.provider == "custom" && res.translated_text == "健康回退译文"
+        ));
+    }
+
+    #[test]
+    fn default_bilingual_routing_detects_chinese_english_and_honors_explicit_targets() {
+        // Default target = "auto": Chinese -> English, English -> Chinese.
+        assert_eq!(
+            resolve_effective_lang_pair("你好，世界", "auto", "auto"),
+            ("auto", "en", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("在 Rust 中使用 HashMap 缓存", "auto", "auto"),
+            ("auto", "en", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("Hello world", "auto", "auto"),
+            ("auto", "zh-CN", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("The word 你好 means hello in English", "auto", "auto"),
+            ("auto", "zh-CN", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("東京タワー", "auto", "auto"),
+            ("auto", "zh-CN", false)
+        );
+
+        // Explicit en <-> zh-CN pairs auto-flip when input matches the target side.
+        assert_eq!(
+            resolve_effective_lang_pair("你好", "en", "zh-CN"),
+            ("zh-CN", "en", true)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("hello", "zh-CN", "en"),
+            ("en", "zh-CN", true)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("hello", "en", "zh-CN"),
+            ("en", "zh-CN", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("你好", "zh-CN", "en"),
+            ("zh-CN", "en", false)
+        );
+
+        // Legacy default ("auto" -> "zh-CN") behaves identically.
+        assert_eq!(
+            resolve_effective_lang_pair("中文测试", "auto", "zh-CN"),
+            ("auto", "en", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("English text", "auto", "zh-CN"),
+            ("auto", "zh-CN", false)
+        );
+
+        // Explicit non-zh/en target language is strictly preserved.
+        assert_eq!(
+            resolve_effective_lang_pair("你好", "auto", "ja"),
+            ("auto", "ja", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("Hello", "auto", "fr"),
+            ("auto", "fr", false)
+        );
+        assert_eq!(
+            resolve_effective_lang_pair("Bonjour", "auto", "en"),
+            ("auto", "en", false)
+        );
+    }
+
+    #[test]
+    fn development_preset_on_microsoft_auto_routes_to_configured_llm_provider() {
+        use crate::config::ProviderConfig;
+        use rusqlite::Connection;
+
+        let ok_url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"互斥锁死锁检测"}}]}"#,
+        );
+
+        let mut config = AppConfig {
+            active_provider: "microsoft".into(),
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                name: "deepseek".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: ok_url,
+                api_key: "sk-configured".into(),
+                model: "deepseek-chat".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        state.lock().unwrap().request_seq = 1;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(perform_translation(
+            TranslationJob {
+                text: "Mutex deadlock detection".into(),
+                source_lang: "auto".into(),
+                target_lang: "auto".into(),
+                provider_name: "microsoft".into(),
+                preset: PromptPreset::Development,
+                request_id: 1,
+            },
+            config,
+            cache,
+            Arc::clone(&state),
+        ));
+
+        let locked = state.lock().unwrap();
+        assert!(
+            locked
+                .fallback_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("开发")
+        );
+        assert!(matches!(
+            &locked.status,
+            TranslationStatus::Success(res)
+                if res.provider == "deepseek"
+                    && res.preset == PromptPreset::Development
+                    && res.target_lang == "zh-CN"
+                    && res.translated_text == "互斥锁死锁检测"
+        ));
+    }
+
+    #[test]
+    fn single_english_word_uses_dictionary_while_phrases_and_llm_presets_use_engine() {
+        use crate::config::ProviderConfig;
+        use rusqlite::{Connection, params};
+
+        let dir = std::env::temp_dir().join(format!("yanxi_router_dict_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("dict.db");
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE stardict (
+                    word TEXT PRIMARY KEY,
+                    phonetic TEXT,
+                    definition TEXT,
+                    translation TEXT,
+                    tag TEXT,
+                    exchange TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stardict (word, phonetic, definition, translation, tag, exchange)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "bank",
+                    "bæŋk",
+                    "",
+                    "n. 银行；河岸\nv. 把…存入银行；信赖",
+                    "cet4",
+                    "s:banks"
+                ],
+            )
+            .unwrap();
+        }
+
+        let phrase_url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"银行账户"}}]}"#,
+        );
+        let mut config = AppConfig {
+            active_provider: "custom".into(),
+            ..AppConfig::default()
+        };
+        config.providers.insert(
+            "custom".into(),
+            ProviderConfig {
+                name: "custom".into(),
+                provider_type: "openai_compatible".into(),
+                base_url: phrase_url,
+                api_key: "sk-local".into(),
+                model: "m1".into(),
+                timeout_seconds: 5.0,
+                system_prompt: "Translate".into(),
+                stream: false,
+            },
+        );
+
+        let router = TranslationRouter::with_dictionary(DictionaryService::from_local_path(
+            db_path.clone(),
+        ));
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&config)));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Single English word hits dictionary with multi-sense meanings + IPA.
+        state.lock().unwrap().request_seq = 1;
+        rt.block_on(perform_translation_with_router(
+            TranslationJob {
+                text: "bank".into(),
+                source_lang: "auto".into(),
+                target_lang: "auto".into(),
+                provider_name: "custom".into(),
+                preset: PromptPreset::Translate,
+                request_id: 1,
+            },
+            config.clone(),
+            cache.clone(),
+            Arc::clone(&state),
+            router.clone(),
+        ));
+        assert!(matches!(
+            &state.lock().unwrap().status,
+            TranslationStatus::Success(res)
+                if res.provider == "dictionary"
+                    && res.phonetic.as_deref() == Some("/bæŋk/")
+                    && res.translated_text.contains("**n.** 银行；河岸")
+                    && res.translated_text.contains("**v.** 把…存入银行")
+        ));
+
+        // 2. Multi-word phrase bypasses dictionary and uses the translation engine.
+        state.lock().unwrap().request_seq = 2;
+        rt.block_on(perform_translation_with_router(
+            TranslationJob {
+                text: "bank account".into(),
+                source_lang: "auto".into(),
+                target_lang: "auto".into(),
+                provider_name: "custom".into(),
+                preset: PromptPreset::Translate,
+                request_id: 2,
+            },
+            config,
+            cache,
+            Arc::clone(&state),
+            router,
+        ));
+        assert!(matches!(
+            &state.lock().unwrap().status,
+            TranslationStatus::Success(res)
+                if res.provider == "custom" && res.translated_text == "银行账户"
+        ));
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -1,14 +1,16 @@
 use eframe::egui;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::platform::{self, WindowMoveRequest};
-use super::state::{ActiveView, SharedPopupState};
+use super::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use super::views::{
     self, history::render_history_view, render_header_bar, settings::render_settings_view,
     theme::sync_theme_and_palette, translator::render_translator_view,
 };
 use crate::config::{AppConfig, ThemeMode};
+use crate::models::PromptPreset;
 
 pub struct PopupApp {
     state: Arc<Mutex<SharedPopupState>>,
@@ -27,6 +29,7 @@ pub struct PopupApp {
     active_resize: Option<egui::viewport::ResizeDirection>,
     drag_anchor: Option<((i32, i32), (f32, f32))>,
     need_win32_style_verify: bool,
+    geometry_repair_gen: Arc<AtomicU64>,
 }
 
 impl PopupApp {
@@ -48,6 +51,7 @@ impl PopupApp {
             active_resize: None,
             drag_anchor: None,
             need_win32_style_verify: false,
+            geometry_repair_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -93,6 +97,12 @@ impl eframe::App for PopupApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
     }
+}
+
+#[derive(Default)]
+struct ShortcutActions {
+    toggle_pin: bool,
+    trigger_retranslate: bool,
 }
 
 #[derive(Default)]
@@ -157,19 +167,210 @@ fn queue_or_apply_geometry(
 impl PopupApp {
     fn render(&mut self, ui: &mut egui::Ui) {
         let ops = {
-            // 全局 Esc 快捷键：随时收起浮窗
-            let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let state = Arc::clone(&self.state);
             let mut lock = match state.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            if escape_pressed {
-                lock.hide_explicit();
+            let shortcut_actions = self.process_keyboard_shortcuts(ui, &mut lock);
+            let mut ops = self.render_with_state(ui, &mut lock);
+            if shortcut_actions.toggle_pin {
+                self.apply_pin_toggle(ui.ctx(), &mut lock, &mut ops);
             }
-            self.render_with_state(ui, &mut lock)
+            if shortcut_actions.trigger_retranslate {
+                let text_to_trans = lock.edit_text.clone();
+                if !text_to_trans.trim().is_empty() {
+                    lock.trigger_translate(&text_to_trans);
+                }
+            }
+            ops
         };
         execute_post_render_ops(ui.ctx(), ops);
+    }
+
+    fn apply_pin_toggle(
+        &mut self,
+        ctx: &egui::Context,
+        lock: &mut SharedPopupState,
+        ops: &mut PostRenderOps,
+    ) {
+        if let Some((pos, size)) =
+            platform::get_window_geometry(lock.x11_window, lock.win32_hwnd)
+        {
+            lock.window_pos = Some(pos);
+            lock.window_size = size;
+        }
+        lock.toggle_pin();
+        sync_window_level(&mut self.last_pinned, ctx, lock, ops);
+        self.config.ui.pinned = lock.is_pinned;
+        self.config.ui.pinned_pos = lock.window_pos;
+        self.config.ui.pinned_size = Some(lock.window_size);
+        views::persist_ui_config(lock, &self.config);
+    }
+
+    fn process_keyboard_shortcuts(
+        &mut self,
+        ui: &egui::Ui,
+        lock: &mut SharedPopupState,
+    ) -> ShortcutActions {
+        let mut actions = ShortcutActions::default();
+        if !lock.is_visible {
+            return actions;
+        }
+
+        let (
+            escape,
+            cmd_pin,
+            cmd_history,
+            cmd_settings,
+            cmd_swap,
+            cmd_focus_source,
+            cmd_copy_translation,
+            alt_preset,
+        ) = ui.input_mut(|i| {
+            let escape = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let cmd_pin = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::P,
+            ));
+            let cmd_history = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::H,
+            ));
+            let cmd_settings = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Comma,
+            ));
+            let cmd_swap = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::S,
+            ));
+            let cmd_focus_source = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::L,
+            ));
+            let cmd_copy_translation = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::C,
+            ));
+            let preset = if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::ALT,
+                egui::Key::Num1,
+            )) {
+                Some(PromptPreset::Translate)
+            } else if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::ALT,
+                egui::Key::Num2,
+            )) {
+                Some(PromptPreset::Development)
+            } else if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::ALT,
+                egui::Key::Num3,
+            )) {
+                Some(PromptPreset::Academic)
+            } else if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::ALT,
+                egui::Key::Num4,
+            )) {
+                Some(PromptPreset::Polish)
+            } else if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::ALT,
+                egui::Key::Num5,
+            )) {
+                Some(PromptPreset::Explain)
+            } else {
+                None
+            };
+            (
+                escape,
+                cmd_pin,
+                cmd_history,
+                cmd_settings,
+                cmd_swap,
+                cmd_focus_source,
+                cmd_copy_translation,
+                preset,
+            )
+        });
+
+        if escape {
+            if lock.active_view != ActiveView::Translator {
+                lock.active_view = ActiveView::Translator;
+                lock.history.confirm_clear = false;
+                lock.history.export_feedback = None;
+            } else {
+                lock.hide_explicit();
+            }
+            return actions;
+        }
+
+        if cmd_pin {
+            actions.toggle_pin = true;
+        }
+
+        if cmd_history {
+            lock.active_view = if lock.active_view == ActiveView::History {
+                ActiveView::Translator
+            } else {
+                ActiveView::History
+            };
+            lock.history.confirm_clear = false;
+            if lock.active_view == ActiveView::History {
+                lock.request_history_load();
+            }
+        }
+
+        if cmd_settings {
+            lock.active_view = if lock.active_view == ActiveView::Settings {
+                ActiveView::Translator
+            } else {
+                ActiveView::Settings
+            };
+            lock.history.confirm_clear = false;
+            if lock.active_view == ActiveView::Settings {
+                let active_p = lock.active_provider.clone();
+                lock.load_provider_settings(&self.config, &active_p);
+                if let Some(ref tx) = lock.tx_command {
+                    let _ = tx.send(GuiCommand::RefreshAutostart);
+                }
+            }
+        }
+
+        if lock.active_view == ActiveView::Translator {
+            if cmd_swap {
+                lock.swap_languages();
+                self.config.source_lang = lock.source_lang.clone();
+                self.config.target_lang = lock.target_lang.clone();
+                let _ = self.config.save();
+                actions.trigger_retranslate = true;
+            }
+            if cmd_focus_source {
+                lock.only_translation = false;
+                lock.focus_source_requested = true;
+            }
+            if cmd_copy_translation {
+                let text = match &lock.status {
+                    TranslationStatus::Success(res) => Some(res.translated_text.clone()),
+                    TranslationStatus::Streaming { partial_text, .. } => Some(partial_text.clone()),
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        if clipboard.set_text(text).is_ok() {
+                            lock.copy_feedback_time = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            if let Some(preset) = alt_preset {
+                if lock.active_preset != preset {
+                    lock.active_preset = preset;
+                    actions.trigger_retranslate = true;
+                }
+            }
+        }
+
+        actions
     }
 
     fn prepare_visibility_and_ops(
@@ -211,33 +412,58 @@ impl PopupApp {
                 // Re-arm geometry repair: a remap can resize/move the window again.
                 self.geometry_checks = 0;
                 self.placing = false;
-                let state = Arc::clone(&self.state);
-                let ctx = ctx.clone();
-                // Mapping the native window may resize or move it. Restore the
-                // stored geometry (which is the pinned position when pinned).
-                // Read it again after the delay so a drag during it is not lost.
-                std::thread::spawn(move || {
-                    // Remap is asynchronous: re-assert a few times instead of once.
-                    for _ in 0..8 {
-                        std::thread::sleep(Duration::from_millis(60));
-                        let target = state.lock().ok().and_then(|lock| {
-                            lock.is_visible.then(|| {
-                                lock.window_pos.map(|pos| {
-                                    (lock.x11_window, lock.win32_hwnd, pos, lock.window_size)
-                                })
-                            })?
-                        });
-                        if let Some((x11_win, win32_hwnd, pos, size)) = target {
-                            platform::apply_window_geometry(&ctx, x11_win, win32_hwnd, pos, size);
-                        } else {
-                            let still_visible = state.lock().map(|l| l.is_visible).unwrap_or(false);
-                            if !still_visible {
+                let has_native_handle = lock.x11_window.is_some() || lock.win32_hwnd.is_some();
+                let generation = self.geometry_repair_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if has_native_handle {
+                    let state = Arc::clone(&self.state);
+                    let repair_gen = Arc::clone(&self.geometry_repair_gen);
+                    let ctx = ctx.clone();
+                    // Coalesced, early-exiting geometry settle: cancels immediately on
+                    // hide or a newer show, and exits once actual geometry matches twice.
+                    std::thread::spawn(move || {
+                        let mut settled_streak = 0u8;
+                        for _ in 0..8 {
+                            std::thread::sleep(Duration::from_millis(55));
+                            if repair_gen.load(Ordering::SeqCst) != generation {
                                 return;
                             }
+                            let target = state.lock().ok().and_then(|lock| {
+                                lock.is_visible.then(|| {
+                                    lock.window_pos.map(|pos| {
+                                        (lock.x11_window, lock.win32_hwnd, pos, lock.window_size)
+                                    })
+                                })?
+                            });
+                            let Some((x11_win, win32_hwnd, pos, size)) = target else {
+                                let still_visible =
+                                    state.lock().map(|l| l.is_visible).unwrap_or(false);
+                                if !still_visible {
+                                    return;
+                                }
+                                continue;
+                            };
+                            if let Some((actual_pos, actual_size)) =
+                                platform::get_window_geometry(x11_win, win32_hwnd)
+                            {
+                                let pos_ok = (actual_pos.0 - pos.0).abs() <= 2.0
+                                    && (actual_pos.1 - pos.1).abs() <= 2.0;
+                                let size_ok = (actual_size.0 - size.0).abs() <= 2.0
+                                    && (actual_size.1 - size.1).abs() <= 2.0;
+                                if pos_ok && size_ok {
+                                    settled_streak += 1;
+                                    if settled_streak >= 2 {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+                            settled_streak = 0;
+                            platform::apply_window_geometry(&ctx, x11_win, win32_hwnd, pos, size);
                         }
-                    }
-                });
+                    });
+                }
             } else {
+                self.geometry_repair_gen.fetch_add(1, Ordering::SeqCst);
                 self.was_focused = false;
                 self.drag_anchor = None;
                 lock.is_popup_open_in_ui = false;
@@ -325,7 +551,7 @@ impl PopupApp {
 
         let mut trigger_retranslate = false;
         let (theme_mode, font_size) = if lock.active_view == ActiveView::Settings {
-            (lock.settings_theme, lock.settings_font_size)
+            (lock.settings.theme, lock.settings.font_size)
         } else {
             (self.config.ui.theme, self.config.ui.effective_font_size())
         };
@@ -364,18 +590,7 @@ impl PopupApp {
                     trigger_retranslate = true;
                 }
                 if header.toggle_pin {
-                    if let Some((pos, size)) =
-                        platform::get_window_geometry(lock.x11_window, lock.win32_hwnd)
-                    {
-                        lock.window_pos = Some(pos);
-                        lock.window_size = size;
-                    }
-                    lock.toggle_pin();
-                    sync_window_level(&mut self.last_pinned, ui.ctx(), lock, &mut ops);
-                    self.config.ui.pinned = lock.is_pinned;
-                    self.config.ui.pinned_pos = lock.window_pos;
-                    self.config.ui.pinned_size = Some(lock.window_size);
-                    views::persist_ui_config(lock, &self.config);
+                    self.apply_pin_toggle(ui.ctx(), lock, &mut ops);
                 }
                 self.handle_header_drag(ui, lock, &mut ops, &header);
 

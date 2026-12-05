@@ -1,17 +1,79 @@
-use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, REFERER, USER_AGENT};
 use reqwest::Client;
+use reqwest::header::{ACCEPT_LANGUAGE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde_json::Value;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::ProviderConfig;
 use crate::models::{TranslationRequest, TranslationResult};
+use crate::translator::{BoxFuture, EngineCapabilities, EngineError, TranslationEngine};
 
-static RE_IG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"IG:"([A-Fa-f0-9]+)""#).unwrap());
-static RE_IID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-iid="([^"]+)""#).unwrap());
-static RE_ABUSE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)",(\d+)\]"#).unwrap());
+fn extract_bing_ig(html: &str) -> Option<String> {
+    let marker = "IG:\"";
+    let mut cursor = html;
+    while let Some((_, rest)) = cursor.split_once(marker) {
+        if let Some(end) = rest.find('"') {
+            let val = &rest[..end];
+            if !val.is_empty() && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(val.to_string());
+            }
+            cursor = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn extract_bing_iid(html: &str) -> Option<String> {
+    let marker = "data-iid=\"";
+    let mut cursor = html;
+    while let Some((_, rest)) = cursor.split_once(marker) {
+        if let Some(end) = rest.find('"') {
+            let val = &rest[..end];
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+            cursor = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn extract_bing_abuse_params(html: &str) -> Option<(String, String, f64)> {
+    let marker = "params_AbusePreventionHelper";
+    let mut cursor = html;
+    while let Some((_, rest)) = cursor.split_once(marker) {
+        let parsed = (|| {
+            let after_eq = rest.trim_start().strip_prefix('=')?.trim_start();
+            let after_bracket = after_eq.strip_prefix('[')?;
+            let end = after_bracket.find(']')?;
+            let inside = &after_bracket[..end];
+
+            let mut parts = inside.splitn(3, ',');
+            let key = parts.next()?.trim();
+            let raw_token = parts.next()?.trim();
+            let raw_interval = parts.next()?.trim();
+
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let token = raw_token.strip_prefix('"')?.strip_suffix('"')?;
+            if token.is_empty() {
+                return None;
+            }
+            let interval_ms = raw_interval.parse::<f64>().ok()?;
+            Some((key.to_string(), token.to_string(), interval_ms))
+        })();
+        if parsed.is_some() {
+            return parsed;
+        }
+        cursor = rest;
+    }
+    None
+}
 
 #[derive(Clone, Debug)]
 struct BingSession {
@@ -123,16 +185,17 @@ impl MicrosoftTranslator {
                 Ok(resp) => {
                     let base_host = resp.url().host_str().unwrap_or("www.bing.com").to_string();
                     if let Ok(html) = resp.text().await {
-                        let ig = RE_IG.captures(&html).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-                        let iid = RE_IID.captures(&html).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-                        let abuse = RE_ABUSE.captures(&html);
+                        let ig = extract_bing_ig(&html);
+                        let iid = extract_bing_iid(&html);
+                        let abuse = extract_bing_abuse_params(&html);
 
-                        if let (Some(ig), Some(iid), Some(abuse)) = (ig, iid, abuse) {
-                            let key = abuse.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
-                            let token = abuse.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
-                            let interval_ms = abuse.get(3).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(3600000.0);
-
-                            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+                        if let (Some(ig), Some(iid), Some((key, token, interval_ms))) =
+                            (ig, iid, abuse)
+                        {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs_f64();
                             let expires_at = now + (interval_ms / 1000.0 - 300.0).max(300.0);
 
                             let session = BingSession {
@@ -310,6 +373,55 @@ impl MicrosoftTranslator {
     }
 
     pub async fn translate(&self, req: &TranslationRequest) -> Result<TranslationResult, Box<dyn std::error::Error + Send + Sync>> {
+        let clean = req.clean_text();
+        let max_chunk_chars = if !self.config.api_key.trim().is_empty() {
+            4500
+        } else {
+            950
+        };
+        if clean.chars().count() <= max_chunk_chars {
+            return self.translate_single(req).await;
+        }
+
+        let chunks = split_text_chunks(&clean, max_chunk_chars);
+        let start = Instant::now();
+        let mut combined = Vec::with_capacity(chunks.len());
+        let mut detected_lang = None;
+
+        for chunk in chunks {
+            let chunk_req = TranslationRequest {
+                text: chunk,
+                source_lang: req.source_lang.clone(),
+                target_lang: req.target_lang.clone(),
+                context: None,
+                preset: req.preset,
+            };
+            let res = self.translate_single(&chunk_req).await?;
+            if !res.is_success() {
+                return Ok(res);
+            }
+            if detected_lang.is_none() {
+                detected_lang = res.detected_lang;
+            }
+            combined.push(res.translated_text);
+        }
+
+        let latency = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        Ok(TranslationResult {
+            original_text: clean,
+            translated_text: combined.join("\n"),
+            source_lang: req.source_lang.clone(),
+            target_lang: req.target_lang.clone(),
+            provider: "microsoft".into(),
+            latency_ms: latency,
+            from_cache: false,
+            phonetic: None,
+            detected_lang,
+            preset: req.preset,
+        })
+    }
+
+    async fn translate_single(&self, req: &TranslationRequest) -> Result<TranslationResult, Box<dyn std::error::Error + Send + Sync>> {
         if !self.config.api_key.trim().is_empty() {
             self.translate_azure_official(req).await
         } else {
@@ -334,5 +446,104 @@ impl MicrosoftTranslator {
             Ok(res) => (false, res.translated_text),
             Err(e) => (false, format!("连接错误: {e}")),
         }
+    }
+}
+
+impl TranslationEngine for MicrosoftTranslator {
+    fn provider_type(&self) -> &'static str {
+        "microsoft"
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            streaming: false,
+            llm_presets: false,
+            requires_api_key: false,
+        }
+    }
+
+    fn translate<'a>(
+        &'a self,
+        req: &'a TranslationRequest,
+    ) -> BoxFuture<'a, Result<TranslationResult, EngineError>> {
+        Box::pin(MicrosoftTranslator::translate(self, req))
+    }
+
+    fn test_connection<'a>(&'a self) -> BoxFuture<'a, (bool, String)> {
+        Box::pin(MicrosoftTranslator::test_connection(self))
+    }
+}
+
+fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        if remaining.chars().count() <= max_chars {
+            let trimmed = remaining.trim();
+            if !trimmed.is_empty() {
+                chunks.push(trimmed.to_string());
+            }
+            break;
+        }
+        // Find byte offset of the max_chars-th character.
+        let hard_end = remaining
+            .char_indices()
+            .nth(max_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(remaining.len());
+        let window = &remaining[..hard_end];
+        // Prefer splitting on sentence boundary, then whitespace, else hard boundary.
+        let split_at = window
+            .rfind(['\n', '。', '！', '？', '.', '!', '?'])
+            .filter(|&pos| pos >= window.len() / 2)
+            .map(|pos| pos + window[pos..].chars().next().map_or(1, char::len_utf8))
+            .or_else(|| {
+                window
+                    .rfind(char::is_whitespace)
+                    .filter(|&pos| pos >= window.len() / 2)
+            })
+            .unwrap_or(hard_end);
+        let piece = remaining[..split_at].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+        remaining = remaining[split_at..].trim_start();
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_text_chunks_breaks_on_sentence_boundaries_without_dropping_utf8() {
+        let text = "第一句话很长。第二句话也很长！Third sentence here. 第四句话结尾。";
+        let chunks = split_text_chunks(text, 16);
+        assert!(chunks.len() >= 3);
+        for c in &chunks {
+            assert!(c.chars().count() <= 16, "chunk too long: {c}");
+        }
+        let rejoined = chunks.join("");
+        assert!(rejoined.contains("第一句话"));
+        assert!(rejoined.contains("第四句话结尾。"));
+    }
+
+    #[test]
+    fn bing_html_extractors_parse_tokens_and_skip_invalid_matches() {
+        let html = r#"
+            <script>var x = {IG:"not-hex!", IG:"A1b2C3D4"};</script>
+            <div data-iid="" data-iid="translator.5028"></div>
+            <script>var params_AbusePreventionHelper = [1733456789000,"tok_Abc-123",3600000];</script>
+        "#;
+        assert_eq!(extract_bing_ig(html).as_deref(), Some("A1b2C3D4"));
+        assert_eq!(extract_bing_iid(html).as_deref(), Some("translator.5028"));
+        assert_eq!(
+            extract_bing_abuse_params(html),
+            Some(("1733456789000".into(), "tok_Abc-123".into(), 3600000.0))
+        );
     }
 }

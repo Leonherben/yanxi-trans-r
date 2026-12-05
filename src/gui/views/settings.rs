@@ -6,6 +6,7 @@ use crate::gui::views::{
     mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button,
     theme::{ThemePalette, theme_mode_label},
 };
+use crate::translator::{capabilities_for_type, provider_descriptor};
 
 pub(crate) fn render_settings_view(
     ui: &mut egui::Ui,
@@ -53,7 +54,7 @@ pub(crate) fn render_settings_view(
                                 .size(palette.fs_action)
                                 .color(palette.sub),
                         );
-                        let mut cur_sel_p = lock.settings_provider.clone();
+                        let mut cur_sel_p = lock.settings.provider.clone();
                         egui::ComboBox::from_id_salt("settings_provider_dropdown")
                             .width(108.0)
                             .selected_text(
@@ -73,12 +74,9 @@ pub(crate) fn render_settings_view(
                             .response
                             .on_hover_text("切换后立即生效并自动重新翻译当前文本");
 
-                        if cur_sel_p != lock.settings_provider {
+                        if cur_sel_p != lock.settings.provider {
                             lock.load_provider_settings(config, &cur_sel_p);
                             lock.active_provider = cur_sel_p.clone();
-                            if cur_sel_p == "microsoft" && lock.active_preset.requires_llm() {
-                                lock.active_preset = crate::models::PromptPreset::Translate;
-                            }
                             config.active_provider = cur_sel_p.clone();
                             let _ = config.save();
                             sync_worker_config(lock, config);
@@ -95,13 +93,13 @@ pub(crate) fn render_settings_view(
                         });
                     });
 
-                    if lock.settings_provider == "microsoft" {
+                    if let Some(hint) =
+                        provider_descriptor(&lock.settings.provider).and_then(|d| d.hint)
+                    {
                         ui.label(
-                            egui::RichText::new(
-                                "微软官方通道默认无需填写 API Key，开箱即用；如有 Azure Key 可填入下方。",
-                            )
-                            .size(10.5)
-                            .color(palette.faint),
+                            egui::RichText::new(hint)
+                                .size(10.5)
+                                .color(palette.faint),
                         );
                     }
 
@@ -144,7 +142,7 @@ pub(crate) fn render_settings_view(
                     // 外观主题与译文字号
                     ui.horizontal(|ui| {
                         setting_label(ui, "外观主题", palette);
-                        let mut theme_mode = lock.settings_theme;
+                        let mut theme_mode = lock.settings.theme;
                         egui::ComboBox::from_id_salt("settings_theme_select")
                             .width(82.0)
                             .selected_text(
@@ -157,8 +155,8 @@ pub(crate) fn render_settings_view(
                                     ui.selectable_value(&mut theme_mode, m, theme_mode_label(m));
                                 }
                             });
-                        if theme_mode != lock.settings_theme {
-                            lock.settings_theme = theme_mode;
+                        if theme_mode != lock.settings.theme {
+                            lock.settings.theme = theme_mode;
                             config.ui.theme = theme_mode;
                             let _ = config.save();
                             sync_worker_config(lock, config);
@@ -171,7 +169,7 @@ pub(crate) fn render_settings_view(
                                 .color(palette.sub),
                         );
                         ui.spacing_mut().slider_width = 64.0;
-                        let mut font_size = lock.settings_font_size;
+                        let mut font_size = lock.settings.font_size;
                         let changed = ui
                             .add(
                                 egui::Slider::new(&mut font_size, 12.0..=20.0)
@@ -182,7 +180,7 @@ pub(crate) fn render_settings_view(
                             .changed();
                         if changed {
                             let clamped = font_size.clamp(12.0, 20.0);
-                            lock.settings_font_size = clamped;
+                            lock.settings.font_size = clamped;
                             config.ui.font_size = clamped;
                             let _ = config.save();
                             sync_worker_config(lock, config);
@@ -193,13 +191,13 @@ pub(crate) fn render_settings_view(
                     ui.horizontal(|ui| {
                         setting_label(ui, "快捷键", palette);
                         let response = ui.add(
-                            egui::TextEdit::singleline(&mut lock.settings_hotkey)
+                            egui::TextEdit::singleline(&mut lock.settings.hotkey)
                                 .hint_text("如: alt+q")
                                 .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(150.0),
                         );
                         if response.changed() {
-                            lock.hotkey_feedback = None;
+                            lock.settings.hotkey_feedback = None;
                         }
                     });
                     ui.horizontal(|ui| {
@@ -211,10 +209,10 @@ pub(crate) fn render_settings_view(
                             let _ = config.save();
                         }
                         ui.add_space(8.0);
-                        let mut autostart = lock.settings_autostart;
+                        let mut autostart = lock.settings.autostart;
                         if ui.checkbox(&mut autostart, "开机自启").changed() {
-                            lock.settings_autostart = autostart;
-                            lock.autostart_feedback = None;
+                            lock.settings.autostart = autostart;
+                            lock.settings.autostart_feedback = None;
                             if let Some(ref tx) = lock.tx_command {
                                 let _ = tx.send(GuiCommand::SetAutostart(autostart));
                             }
@@ -222,7 +220,7 @@ pub(crate) fn render_settings_view(
                     });
                     ui.horizontal(|ui| {
                         setting_label(ui, "容灾", palette);
-                        let mut fallback_enabled = lock.settings_fallback_to_microsoft;
+                        let mut fallback_enabled = lock.settings.fallback_to_microsoft;
                         if ui
                             .checkbox(
                                 &mut fallback_enabled,
@@ -230,14 +228,27 @@ pub(crate) fn render_settings_view(
                             )
                             .changed()
                         {
-                            lock.settings_fallback_to_microsoft = fallback_enabled;
+                            lock.settings.fallback_to_microsoft = fallback_enabled;
                             config.fallback_provider =
                                 fallback_enabled.then(|| "microsoft".to_string());
                             let _ = config.save();
                             sync_worker_config(lock, config);
                         }
                     });
-                    if let Some((ok, ref msg)) = lock.autostart_feedback {
+                    ui.horizontal(|ui| {
+                        setting_label(ui, "词典", palette);
+                        if ui
+                            .checkbox(
+                                &mut config.enable_word_dictionary,
+                                "英文单词优先查词典（多义项 + 音标）",
+                            )
+                            .changed()
+                        {
+                            let _ = config.save();
+                            sync_worker_config(lock, config);
+                        }
+                    });
+                    if let Some((ok, ref msg)) = lock.settings.autostart_feedback {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(msg)
@@ -247,7 +258,7 @@ pub(crate) fn render_settings_view(
                             .wrap(),
                         );
                     }
-                    if let Some((ok, msg)) = &lock.hotkey_feedback {
+                    if let Some((ok, msg)) = &lock.settings.hotkey_feedback {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(msg)
@@ -262,7 +273,7 @@ pub(crate) fn render_settings_view(
                     ui.horizontal(|ui| {
                         setting_label(ui, "API Key", palette);
                         ui.add(
-                            egui::TextEdit::singleline(&mut lock.settings_api_key)
+                            egui::TextEdit::singleline(&mut lock.settings.api_key)
                                 .password(!*show_key_plain)
                                 .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width((ui.available_width() - 48.0).max(40.0)),
@@ -277,7 +288,7 @@ pub(crate) fn render_settings_view(
                     ui.horizontal(|ui| {
                         setting_label(ui, "Base URL", palette);
                         ui.add(
-                            egui::TextEdit::singleline(&mut lock.settings_base_url)
+                            egui::TextEdit::singleline(&mut lock.settings.base_url)
                                 .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(ui.available_width()),
                         );
@@ -287,16 +298,27 @@ pub(crate) fn render_settings_view(
                     ui.horizontal(|ui| {
                         setting_label(ui, "模型", palette);
                         ui.add(
-                            egui::TextEdit::singleline(&mut lock.settings_model)
+                            egui::TextEdit::singleline(&mut lock.settings.model)
                                 .font(egui::FontId::proportional(palette.fs_action))
                                 .desired_width(ui.available_width()),
                         );
                     });
 
-                    if lock.settings_provider != "microsoft" {
+                    let current_provider_type = config
+                        .providers
+                        .get(&lock.settings.provider)
+                        .map(|c| c.provider_type.clone())
+                        .or_else(|| {
+                            provider_descriptor(&lock.settings.provider)
+                                .map(|d| d.provider_type.to_string())
+                        })
+                        .unwrap_or_else(|| "openai_compatible".to_string());
+                    let current_caps = capabilities_for_type(&current_provider_type);
+
+                    if current_caps.streaming {
                         ui.horizontal(|ui| {
                             setting_label(ui, "流式", palette);
-                            ui.checkbox(&mut lock.settings_stream, "启用流式输出 (SSE)");
+                            ui.checkbox(&mut lock.settings.stream, "启用流式输出 (SSE)");
                         });
                     }
 
@@ -317,22 +339,18 @@ pub(crate) fn render_settings_view(
                             .on_hover_text("测试当前服务商接口是否联通")
                             .clicked()
                         {
-                            let p_name = lock.settings_provider.clone();
+                            let p_name = lock.settings.provider.clone();
                             let p_cfg = ProviderConfig {
                                 name: p_name.clone(),
-                                provider_type: if p_name == "microsoft" {
-                                    "microsoft".into()
-                                } else {
-                                    "openai_compatible".into()
-                                },
-                                base_url: lock.settings_base_url.clone(),
-                                api_key: lock.settings_api_key.clone(),
-                                model: lock.settings_model.clone(),
+                                provider_type: current_provider_type.clone(),
+                                base_url: lock.settings.base_url.clone(),
+                                api_key: lock.settings.api_key.clone(),
+                                model: lock.settings.model.clone(),
                                 timeout_seconds: 10.0,
                                 system_prompt: "You are a professional translator.".into(),
-                                stream: lock.settings_stream,
+                                stream: lock.settings.stream,
                             };
-                            lock.test_feedback = Some((true, "正在连接测试中...".into()));
+                            lock.settings.test_feedback = Some((true, "正在连接测试中...".into()));
                             if let Some(ref tx) = lock.tx_command {
                                 let _ = tx.send(GuiCommand::TestProvider {
                                     provider_name: p_name,
@@ -356,27 +374,28 @@ pub(crate) fn render_settings_view(
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(6.0);
                             if ui.add(save_btn).clicked() {
-                                let new_hotkey = lock.settings_hotkey.trim().to_lowercase();
+                                let new_hotkey = lock.settings.hotkey.trim().to_lowercase();
                                 if let Err(error) =
                                     crate::selection::hotkey::validate_hotkey(&new_hotkey)
                                 {
-                                    lock.hotkey_feedback = Some((false, error));
-                                    lock.test_feedback = None;
+                                    lock.settings.hotkey_feedback = Some((false, error));
+                                    lock.settings.test_feedback = None;
                                     return;
                                 }
-                                let p_name = lock.settings_provider.clone();
+                                let p_name = lock.settings.provider.clone();
                                 let mut p_cfg =
                                     config.providers.get(&p_name).cloned().unwrap_or_default();
-                                p_cfg.api_key = lock.settings_api_key.clone();
-                                p_cfg.base_url = lock.settings_base_url.clone();
-                                p_cfg.model = lock.settings_model.clone();
-                                p_cfg.stream = lock.settings_stream;
+                                p_cfg.api_key = lock.settings.api_key.clone();
+                                p_cfg.base_url = lock.settings.base_url.clone();
+                                p_cfg.model = lock.settings.model.clone();
+                                p_cfg.stream = lock.settings.stream;
                                 config.providers.insert(p_name, p_cfg);
 
-                                config.ui.theme = lock.settings_theme;
-                                config.ui.font_size = lock.settings_font_size.clamp(12.0, 20.0);
+                                config.ui.theme = lock.settings.theme;
+                                config.ui.font_size = lock.settings.font_size.clamp(12.0, 20.0);
                                 config.fallback_provider = lock
-                                    .settings_fallback_to_microsoft
+                                    .settings
+                                    .fallback_to_microsoft
                                     .then(|| "microsoft".to_string());
 
                                 // 同步更新快捷键配置
@@ -391,10 +410,11 @@ pub(crate) fn render_settings_view(
                                             let _ =
                                                 tx.send(GuiCommand::SaveConfig(config.clone()));
                                         }
-                                        lock.test_feedback = Some((true, "配置保存成功".into()));
+                                        lock.settings.test_feedback =
+                                            Some((true, "配置保存成功".into()));
                                     }
                                     Err(error) => {
-                                        lock.test_feedback =
+                                        lock.settings.test_feedback =
                                             Some((false, format!("配置保存失败：{error}")));
                                     }
                                 }
@@ -402,7 +422,7 @@ pub(crate) fn render_settings_view(
                         });
                     });
 
-                    if let Some((ok, ref msg)) = lock.test_feedback {
+                    if let Some((ok, ref msg)) = lock.settings.test_feedback {
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             status_dot(ui, if ok { palette.ok } else { palette.err });

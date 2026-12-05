@@ -5,8 +5,12 @@ use std::sync::Arc;
 
 pub fn configure_cjk_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
+    let mut changed = false;
+    let mut cjk_has_ipa = false;
+
     if let Some((name, data)) = load_best_cjk_font() {
         println!("[Yanxi] 成功加载中文字体: {name}");
+        cjk_has_ipa = supports_ipa(Arc::clone(&data));
         fonts.font_data.insert(name.clone(), data);
         fonts
             .families
@@ -18,9 +22,29 @@ pub fn configure_cjk_fonts(ctx: &Context) {
             .entry(FontFamily::Monospace)
             .or_default()
             .push(name);
-        ctx.set_fonts(fonts);
+        changed = true;
     } else {
         eprintln!("[Yanxi] 未找到包含中文字符的字体，请安装系统中文字体后重试");
+    }
+
+    if !cjk_has_ipa {
+        if let Some((ipa_name, ipa_data)) = load_ipa_fallback_font() {
+            println!("[Yanxi] 成功加载 IPA 音标字体: {ipa_name}");
+            fonts.font_data.insert(ipa_name.clone(), ipa_data);
+            let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+            let insert_idx = usize::from(changed).min(prop.len());
+            prop.insert(insert_idx, ipa_name.clone());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(ipa_name);
+            changed = true;
+        }
+    }
+
+    if changed {
+        ctx.set_fonts(fonts);
     }
 }
 
@@ -34,6 +58,70 @@ fn supports_chinese(data: Arc<FontData>) -> bool {
     "中文翻译设置"
         .chars()
         .all(|c| charmap.map(c).is_some_and(|id| id != GlyphId::NOTDEF))
+}
+
+fn supports_ipa(data: Arc<FontData>) -> bool {
+    let Ok(font) = skrifa::FontRef::from_index(data.font.as_ref(), data.index) else {
+        return false;
+    };
+    let charmap = font.charmap();
+    "əʊˈˌɪŋʃθː"
+        .chars()
+        .all(|c| charmap.map(c).is_some_and(|id| id != GlyphId::NOTDEF))
+}
+
+fn load_ipa_fallback_font() -> Option<(String, Arc<FontData>)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    if let Ok(output) = std::process::Command::new("fc-match")
+        .args([
+            "-s",
+            "-f",
+            "%{file}\n",
+            ":charset=0259,028a,02c8,02cc,026a,014b,0283,03b8",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            candidates.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    candidates.extend(
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
+
+    let mut checked = std::collections::HashSet::new();
+    for path in candidates {
+        if !checked.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            let data = Arc::new(FontData::from_owned(bytes));
+            if supports_ipa(Arc::clone(&data)) {
+                let name = format!(
+                    "ipa_{}",
+                    Path::new(&path).file_name()?.to_string_lossy()
+                );
+                return Some((name, data));
+            }
+        }
+    }
+    None
 }
 
 fn load_best_cjk_font() -> Option<(String, Arc<FontData>)> {
@@ -170,5 +258,14 @@ mod tests {
     fn rejects_font_missing_some_required_cjk_glyphs() {
         let partial = build_test_sfnt_with_chars(&['?', '◻', '中', '文']);
         assert!(!supports_chinese(partial));
+    }
+
+    #[test]
+    fn validates_ipa_glyph_coverage() {
+        let full_ipa = build_test_sfnt_with_chars(&['ə', 'ʊ', 'ˈ', 'ˌ', 'ɪ', 'ŋ', 'ʃ', 'θ', 'ː']);
+        assert!(supports_ipa(full_ipa));
+
+        let missing_upsilon = build_test_sfnt_with_chars(&['ə', 'ˈ', 'ˌ', 'ɪ']);
+        assert!(!supports_ipa(missing_upsilon));
     }
 }

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod config;
+pub mod dictionary;
 pub mod export;
 pub mod gui;
 pub mod models;

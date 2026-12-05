@@ -9,11 +9,8 @@ use crate::gui::platform;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
 use crate::selection::SelectionEvent;
-use crate::translator::create_translator;
 
-#[allow(unused_imports)]
-pub(crate) use translation::{TranslationJob, perform_translation};
-use translation::spawn_translation_task;
+use translation::{TranslationJob, TranslationRouter, spawn_translation_task};
 
 pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Option<&str>) {
     let now = std::time::Instant::now();
@@ -65,6 +62,7 @@ pub(crate) async fn handle_worker_events(
 ) {
     let mut next_request_id: u64 = 0;
     let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
+    let router = TranslationRouter::with_system_dictionary();
 
     loop {
         tokio::select! {
@@ -115,19 +113,8 @@ pub(crate) async fn handle_worker_events(
                             continue;
                         }
 
-                        let _ = (s_origin, s_size);
-                        let (s_origin, s_size) = {
-                            #[cfg(windows)]
-                            {
-                                let (ox, oy, sw, sh) =
-                                    platform::win32_window::monitor_work_area_for_point(pos.0, pos.1);
-                                ((ox, oy), (sw, sh))
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                (s_origin, s_size)
-                            }
-                        };
+                        let (s_origin, s_size) =
+                            platform::work_area_for_point(pos, (s_origin, s_size));
 
                         let (win_w, win_h) = window_size;
                         let target_pos = SharedPopupState::compute_target_pos_in_bounds(
@@ -160,13 +147,7 @@ pub(crate) async fn handle_worker_events(
                             lock.status = TranslationStatus::Loading {
                                 original_text: text.clone(),
                             };
-                            let preset = if lock.active_provider == "microsoft"
-                                && lock.active_preset.requires_llm()
-                            {
-                                crate::models::PromptPreset::Translate
-                            } else {
-                                lock.active_preset
-                            };
+                            let preset = lock.active_preset;
                             (
                                 lock.active_provider.clone(),
                                 preset,
@@ -175,29 +156,13 @@ pub(crate) async fn handle_worker_events(
                                 lock.ctx.clone(),
                             )
                         };
-                        if !is_pinned {
-                            #[cfg(target_os = "linux")]
-                            if let Some(win) = x11_win {
-                                platform::x11_window::move_resize_x11(
-                                    win,
-                                    target_pos.0 as i32,
-                                    target_pos.1 as i32,
-                                    win_w as u32,
-                                    win_h as u32,
-                                );
-                                platform::x11_window::raise_window_x11(win);
-                            }
-                            #[cfg(windows)]
-                            if let Some(hwnd) = win32_hwnd {
-                                platform::win32_window::wake_win32_window(hwnd);
-                            }
-                        } else {
-                            #[cfg(windows)]
-                            if let Some(hwnd) = win32_hwnd {
-                                platform::win32_window::wake_win32_window(hwnd);
-                            }
-                        }
-                        let _ = (x11_win, win32_hwnd);
+                        platform::apply_selection_popup_window(
+                            x11_win,
+                            win32_hwnd,
+                            is_pinned,
+                            target_pos,
+                            (win_w, win_h),
+                        );
                         if let Some(ctx) = ctx_to_wake {
                             ctx.request_repaint();
                         }
@@ -219,6 +184,7 @@ pub(crate) async fn handle_worker_events(
                             &config,
                             &cache,
                             &state,
+                            &router,
                         ));
                     }
                     SelectionEvent::Cleared { .. } => {
@@ -302,13 +268,15 @@ pub(crate) async fn handle_worker_events(
                             &config,
                             &cache,
                             &state,
+                            &router,
                         ));
                     }
                     GuiCommand::TestProvider { provider_name, provider_config } => {
                         println!("[Yanxi] 连通性测试: [{}]", provider_name);
                         let state_task = Arc::clone(&state);
+                        let pool = router.engine_pool().clone();
                         tokio::spawn(async move {
-                            let translator = create_translator(&provider_config);
+                            let translator = pool.get_or_create(&provider_config);
                             let req = TranslationRequest::with_langs("Hello", "en", "zh-CN");
                             let feedback = match translator.translate(&req).await {
                                 Ok(res) if res.is_success() => {
@@ -318,7 +286,7 @@ pub(crate) async fn handle_worker_events(
                                 Err(e) => (false, format!("连接失败: {e}")),
                             };
                             if let Ok(mut lock) = state_task.lock() {
-                                lock.test_feedback = Some(feedback);
+                                lock.settings.test_feedback = Some(feedback);
                                 lock.request_repaint();
                             }
                         });
@@ -354,10 +322,10 @@ pub(crate) async fn handle_worker_events(
                         if let Ok(mut lock) = state.lock() {
                             lock.mark_shown(std::time::Instant::now());
                             lock.active_view = ActiveView::Settings;
-                            lock.confirm_clear_history = false;
+                            lock.history.confirm_clear = false;
                             let active_p = lock.active_provider.clone();
                             lock.load_provider_settings(&config, &active_p);
-                            lock.settings_autostart = autostart;
+                            lock.settings.autostart = autostart;
                             lock.pending_win32_show = Some(true);
                             lock.request_repaint();
                         }
@@ -367,8 +335,8 @@ pub(crate) async fn handle_worker_events(
                             .await
                             .unwrap_or(false);
                         if let Ok(mut lock) = state.lock() {
-                            lock.settings_autostart = autostart;
-                            lock.autostart_feedback = None;
+                            lock.settings.autostart = autostart;
+                            lock.settings.autostart_feedback = None;
                             lock.request_repaint();
                         }
                     }
@@ -382,20 +350,20 @@ pub(crate) async fn handle_worker_events(
                         if let Ok(mut lock) = state.lock() {
                             match res {
                                 Ok((Ok(()), actual)) => {
-                                    lock.settings_autostart = actual;
+                                    lock.settings.autostart = actual;
                                     let msg = if actual {
                                         "已开启开机自动启动（静默启动）"
                                     } else {
                                         "已关闭开机自动启动"
                                     };
-                                    lock.autostart_feedback = Some((true, msg.into()));
+                                    lock.settings.autostart_feedback = Some((true, msg.into()));
                                 }
                                 Ok((Err(err), actual)) => {
-                                    lock.settings_autostart = actual;
-                                    lock.autostart_feedback = Some((false, err));
+                                    lock.settings.autostart = actual;
+                                    lock.settings.autostart_feedback = Some((false, err));
                                 }
                                 Err(err) => {
-                                    lock.autostart_feedback =
+                                    lock.settings.autostart_feedback =
                                         Some((false, format!("开机自启操作失败: {err}")));
                                 }
                             }
@@ -408,7 +376,7 @@ pub(crate) async fn handle_worker_events(
                     } => {
                         let entries = cache.list_history(only_favorites, &query, 100);
                         if let Ok(mut lock) = state.lock() {
-                            lock.history_entries = entries;
+                            lock.history.entries = entries;
                             lock.request_repaint();
                         }
                     }
@@ -459,7 +427,7 @@ pub(crate) async fn handle_worker_events(
                                 path: None,
                             });
                             if let Ok(mut lock) = state_task.lock() {
-                                lock.export_feedback = Some(feedback);
+                                lock.history.export_feedback = Some(feedback);
                                 lock.request_repaint();
                             }
                         });
@@ -502,7 +470,7 @@ pub(crate) async fn handle_worker_events(
                                 path: None,
                             });
                             if let Ok(mut lock) = state_task.lock() {
-                                lock.export_feedback = Some(feedback);
+                                lock.history.export_feedback = Some(feedback);
                                 lock.request_repaint();
                             }
                         });
@@ -521,13 +489,13 @@ fn reload_history_entries(
     let filter = state
         .lock()
         .ok()
-        .map(|lock| (lock.history_only_favorites, lock.history_query.clone()));
+        .map(|lock| (lock.history.only_favorites, lock.history.query.clone()));
     let Some((only_favorites, query)) = filter else {
         return;
     };
     let entries = cache.list_history(only_favorites, &query, 100);
     if let Ok(mut lock) = state.lock() {
-        lock.history_entries = entries;
+        lock.history.entries = entries;
         if let Some((target_hk, new_fav)) = fav_update {
             if target_hk.is_none() || lock.current_hash_key.as_deref() == target_hk {
                 lock.current_is_favorite = new_fav;

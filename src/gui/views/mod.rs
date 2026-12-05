@@ -81,7 +81,7 @@ pub(crate) fn render_header_bar(
                         let _ = config.save();
                         sync_worker_config(lock, config);
                     }
-                    if language_selector(ui, "target", &mut target_lang, false, palette).changed() {
+                    if language_selector(ui, "target", &mut target_lang, true, palette).changed() {
                         events.trigger_retranslate = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -113,7 +113,7 @@ pub(crate) fn render_header_bar(
                             } else {
                                 ActiveView::Settings
                             };
-                            lock.confirm_clear_history = false;
+                            lock.history.confirm_clear = false;
                             if lock.active_view == ActiveView::Settings {
                                 let active_p = lock.active_provider.clone();
                                 lock.load_provider_settings(config, &active_p);
@@ -137,7 +137,7 @@ pub(crate) fn render_header_bar(
                             } else {
                                 ActiveView::History
                             };
-                            lock.confirm_clear_history = false;
+                            lock.history.confirm_clear = false;
                             if lock.active_view == ActiveView::History {
                                 lock.request_history_load();
                             }
@@ -206,7 +206,7 @@ pub(crate) fn language_selector(
     auto: bool,
     palette: &ThemePalette,
 ) -> egui::Response {
-    let width = if auto { 64.0 } else { 52.0 };
+    let width = if auto && name == "source" { 64.0 } else { 56.0 };
     let (rect, mut response) =
         ui.allocate_exact_size(egui::vec2(width, HEADER_HEIGHT), egui::Sense::click());
     record_control(ui, name, rect);
@@ -240,7 +240,12 @@ pub(crate) fn language_selector(
         .width(160.0)
         .show(|ui| {
             if auto {
-                ui.selectable_value(lang, "auto".into(), "自动检测");
+                let auto_label = if name == "target" {
+                    "自动 (中↔英)"
+                } else {
+                    "自动检测"
+                };
+                ui.selectable_value(lang, "auto".into(), auto_label);
             }
             for (code, label) in COMMON_LANGS {
                 ui.selectable_value(lang, code.into(), label);
@@ -596,9 +601,9 @@ pub(crate) mod test_support {
         state.active_view = active_view;
         state.only_translation = collapsed;
         state.edit_text = "Long source text with words that wrap and scroll.\n".repeat(100);
-        state.settings_base_url = "https://example.com/".repeat(50);
-        state.test_feedback = Some((false, "Long provider failure feedback. ".repeat(100)));
-        state.hotkey_feedback = Some((
+        state.settings.base_url = "https://example.com/".repeat(50);
+        state.settings.test_feedback = Some((false, "Long provider failure feedback. ".repeat(100)));
+        state.settings.hotkey_feedback = Some((
             false,
             "Registration feedback with a long explanation. ".repeat(20),
         ));

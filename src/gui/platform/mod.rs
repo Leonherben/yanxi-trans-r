@@ -276,3 +276,162 @@ pub(crate) fn apply_window_geometry(
         eframe::egui::vec2(size.0 / scale, size.1 / scale),
     ));
 }
+
+/// Resolve the active monitor work area `(origin, size)` for a screen-space point,
+/// falling back to the cached metrics on platforms without per-point queries.
+pub(crate) fn work_area_for_point(
+    pos: (i32, i32),
+    fallback: ((f32, f32), (f32, f32)),
+) -> ((f32, f32), (f32, f32)) {
+    #[cfg(windows)]
+    {
+        let _ = fallback;
+        let (ox, oy, sw, sh) = win32_window::monitor_work_area_for_point(pos.0, pos.1);
+        ((ox, oy), (sw, sh))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pos;
+        fallback
+    }
+}
+
+/// Apply native positioning/raise/wake after a selection event opens or moves the popup.
+pub(crate) fn apply_selection_popup_window(
+    x11_window: Option<u32>,
+    win32_hwnd: Option<isize>,
+    is_pinned: bool,
+    target_pos: (f32, f32),
+    window_size: (f32, f32),
+) {
+    #[cfg(target_os = "linux")]
+    if !is_pinned {
+        if let Some(win) = x11_window {
+            x11_window::move_resize_x11(
+                win,
+                target_pos.0 as i32,
+                target_pos.1 as i32,
+                window_size.0 as u32,
+                window_size.1 as u32,
+            );
+            x11_window::raise_window_x11(win);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(hwnd) = win32_hwnd {
+        let _ = (is_pinned, target_pos, window_size);
+        win32_window::wake_win32_window(hwnd);
+    }
+    let _ = (x11_window, win32_hwnd, is_pinned, target_pos, window_size);
+}
+
+/// Pre-captured cursor & monitor work area gathered outside the `SharedPopupState` mutex.
+pub(crate) struct HotkeyCursorContext {
+    #[cfg(windows)]
+    win32_area: Option<(i32, i32, f32, f32, f32, f32)>,
+}
+
+pub(crate) fn capture_hotkey_cursor_context() -> HotkeyCursorContext {
+    #[cfg(windows)]
+    {
+        let win32_area = win32_window::cursor_pos_win32().map(|(px, py)| {
+            let (ox, oy, s_w, s_h) = win32_window::monitor_work_area_for_point(px, py);
+            (px, py, ox, oy, s_w, s_h)
+        });
+        HotkeyCursorContext { win32_area }
+    }
+    #[cfg(not(windows))]
+    {
+        HotkeyCursorContext {}
+    }
+}
+
+/// Deferred native window operations to execute after releasing `SharedPopupState`.
+pub(crate) struct HotkeyFollowPlan {
+    pub is_visible: bool,
+    pub win32_hwnd: Option<isize>,
+    pub x11_move: Option<WindowMoveRequest<u32>>,
+    pub x11_raise: Option<u32>,
+    pub ctx: Option<eframe::egui::Context>,
+}
+
+pub(crate) fn prepare_hotkey_follow(
+    lock: &mut SharedPopupState,
+    cursor_ctx: HotkeyCursorContext,
+) -> HotkeyFollowPlan {
+    let (x11_move, x11_raise): (Option<WindowMoveRequest<u32>>, Option<u32>) =
+        if lock.is_visible && !lock.is_pinned {
+            lock.should_update_pos = true;
+            #[cfg(target_os = "linux")]
+            {
+                let _ = cursor_ctx;
+                x11_window::prepare_hotkey_follow_x11(lock)
+            }
+            #[cfg(windows)]
+            {
+                if let Some((px, py, ox, oy, s_w, s_h)) = cursor_ctx.win32_area {
+                    lock.screen_origin = (ox, oy);
+                    lock.screen_size = (s_w, s_h);
+                    lock.cursor_pos = (px, py);
+                    let (win_w, win_h) = lock.window_size;
+                    let target_pos = SharedPopupState::compute_target_pos_in_bounds(
+                        px,
+                        py,
+                        win_w,
+                        win_h,
+                        (ox, oy, s_w, s_h),
+                    );
+                    lock.window_pos = Some(target_pos);
+                }
+                (None, None)
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = cursor_ctx;
+                (None, None)
+            }
+        } else {
+            let _ = cursor_ctx;
+            (None, None)
+        };
+
+    if lock.is_visible {
+        lock.pending_win32_show = Some(true);
+    }
+
+    HotkeyFollowPlan {
+        is_visible: lock.is_visible,
+        win32_hwnd: lock.win32_hwnd,
+        x11_move,
+        x11_raise,
+        ctx: lock.ctx.clone(),
+    }
+}
+
+pub(crate) fn execute_hotkey_follow(plan: HotkeyFollowPlan) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(req) = plan.x11_move {
+            x11_window::move_resize_x11(
+                req.handle,
+                req.pos.0 as i32,
+                req.pos.1 as i32,
+                req.size.0 as u32,
+                req.size.1 as u32,
+            );
+        }
+        if let Some(win) = plan.x11_raise {
+            x11_window::raise_window_x11(win);
+        }
+    }
+    #[cfg(windows)]
+    if plan.is_visible {
+        if let Some(hwnd) = plan.win32_hwnd {
+            win32_window::wake_win32_window(hwnd);
+        }
+    }
+    let _ = (plan.is_visible, plan.win32_hwnd, plan.x11_move, plan.x11_raise);
+    if let Some(ctx) = plan.ctx {
+        ctx.request_repaint();
+    }
+}

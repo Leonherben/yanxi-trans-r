@@ -6,9 +6,10 @@ use crate::config::AppConfig;
 use crate::gui::state::{GuiCommand, SharedPopupState, TranslationStatus};
 use crate::gui::views::{
     footer_row, footer_star_button, markdown::build_markdown_layout_job, pane_footer_rect,
-    record_control, text_button, theme::ThemePalette,
+    record_control, status_dot, text_button, theme::ThemePalette,
 };
 use crate::models::PromptPreset;
+use crate::translator::provider_supports_llm_presets;
 use crate::tts::{TtsVoice, detect_tts_voice};
 
 pub(crate) fn render_translator_view(
@@ -24,6 +25,9 @@ pub(crate) fn render_translator_view(
         .copy_feedback_time
         .map(|t| t.elapsed() < Duration::from_millis(1500))
         .unwrap_or(false);
+    if is_copied {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
 
     // Reserve bounded pane rectangles; long text scrolls inside them.
     let (content, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
@@ -69,6 +73,10 @@ pub(crate) fn render_translator_view(
                         )
                     })
                     .inner;
+                if lock.focus_source_requested {
+                    lock.focus_source_requested = false;
+                    response.request_focus();
+                }
                 if response.has_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
                 {
@@ -172,21 +180,38 @@ pub(crate) fn render_translator_view(
             ui.horizontal(|ui| {
                 ui.set_height(20.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for preset in PromptPreset::ALL {
+                let supports_llm =
+                    provider_supports_llm_presets(&config.providers, &lock.active_provider);
+                let configured_llm =
+                    crate::translator::find_configured_llm_provider(&config.providers);
+                for (idx, preset) in PromptPreset::ALL.into_iter().enumerate() {
                     let active = lock.active_preset == preset;
-                    let enabled = !preset.requires_llm() || lock.active_provider != "microsoft";
-                    let resp = preset_pill(ui, preset, active, enabled, palette);
-                    let tip = if !enabled {
-                        "此模式需要切换至大模型引擎（如 DeepSeek / OpenAI / GLM / Ollama）"
-                    } else {
-                        match preset {
-                            PromptPreset::Translate => "标准翻译模式",
-                            PromptPreset::Academic => "学术论文翻译（保留专有名词与严谨句式）",
-                            PromptPreset::Polish => "母语级地道润色改写",
-                            PromptPreset::Explain => "词典式结构化释义、用法与例句",
+                    let resp = preset_pill(ui, preset, active, true, palette);
+                    let shortcut_num = idx + 1;
+                    let desc = match preset {
+                        PromptPreset::Translate => "标准翻译模式",
+                        PromptPreset::Development => {
+                            "开发文档/代码/报错翻译（保留标识符与工程术语）"
                         }
+                        PromptPreset::Academic => "学术论文翻译（保留专有名词与严谨句式）",
+                        PromptPreset::Polish => "母语级地道润色改写",
+                        PromptPreset::Explain => "词典式结构化释义、用法与例句",
                     };
-                    if resp.on_hover_text(tip).clicked() && enabled && lock.active_preset != preset {
+                    let tip = if preset.requires_llm() && !supports_llm {
+                        if let Some(ref llm_id) = configured_llm {
+                            format!(
+                                "{desc} (Alt+{shortcut_num}，将自动调用已配置的 {})",
+                                crate::config::provider_display_name(llm_id)
+                            )
+                        } else {
+                            format!(
+                                "{desc} (Alt+{shortcut_num}；配置大模型 Key 后效果更佳)"
+                            )
+                        }
+                    } else {
+                        format!("{desc} (Alt+{shortcut_num})")
+                    };
+                    if resp.on_hover_text(tip).clicked() && lock.active_preset != preset {
                         lock.active_preset = preset;
                         if !lock.edit_text.trim().is_empty() {
                             trigger_retranslate = true;
@@ -243,17 +268,33 @@ pub(crate) fn render_translator_view(
                                 .wrap(),
                             );
                         }
-                        let job = build_markdown_layout_job(&result.translated_text, palette);
-                        ui.add(egui::Label::new(job).selectable(true).wrap());
-                        if let Some(phonetic) = &result.phonetic {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(phonetic)
-                                        .size(palette.fs_action)
-                                        .color(palette.sub),
-                                )
-                                .wrap(),
-                            );
+                        if result.provider == "dictionary" {
+                            if let Some(phonetic) = &result.phonetic {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(phonetic)
+                                            .size(palette.fs_action)
+                                            .color(palette.sub),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                            }
+                            let job = build_markdown_layout_job(&result.translated_text, palette);
+                            ui.add(egui::Label::new(job).selectable(true).wrap());
+                        } else {
+                            let job = build_markdown_layout_job(&result.translated_text, palette);
+                            ui.add(egui::Label::new(job).selectable(true).wrap());
+                            if let Some(phonetic) = &result.phonetic {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(phonetic)
+                                            .size(palette.fs_action)
+                                            .color(palette.sub),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
                     }
                     TranslationStatus::Error {
@@ -288,20 +329,44 @@ pub(crate) fn render_translator_view(
                     }
                 });
             footer_row(ui, footer_rect, "translation_footer", |ui| {
-                let label = match &status {
-                    TranslationStatus::Success(result) if result.from_cache => "缓存".into(),
-                    TranslationStatus::Success(result) => format!("{:.0} ms", result.latency_ms),
-                    TranslationStatus::Loading { .. } => "翻译中".into(),
-                    TranslationStatus::Streaming { .. } => "生成中".into(),
-                    TranslationStatus::Error { .. } => "失败".into(),
-                    TranslationStatus::Idle => "就绪".into(),
+                let (label_text, dot_color, text_color) = match &status {
+                    TranslationStatus::Success(result) if result.from_cache => {
+                        ("缓存".into(), Some(palette.ok), palette.ok)
+                    }
+                    TranslationStatus::Success(result) => (
+                        format!("{:.0} ms", result.latency_ms),
+                        Some(palette.ok),
+                        palette.sub,
+                    ),
+                    TranslationStatus::Loading { .. } => {
+                        ("翻译中".into(), Some(palette.active), palette.active)
+                    }
+                    TranslationStatus::Streaming { .. } => {
+                        ("生成中".into(), Some(palette.active), palette.active)
+                    }
+                    TranslationStatus::Error { .. } => {
+                        ("失败".into(), Some(palette.err), palette.err)
+                    }
+                    TranslationStatus::Idle => ("就绪".into(), None, palette.faint),
                 };
-                let label = ui.label(
-                    egui::RichText::new(label)
-                        .size(palette.fs_action)
-                        .color(palette.sub),
-                );
-                record_control(ui, "translation_status", label.rect);
+                let badge = egui::Frame::new()
+                    .fill(palette.fill)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(color) = dot_color {
+                                status_dot(ui, color);
+                            }
+                            ui.label(
+                                egui::RichText::new(label_text)
+                                    .size(palette.fs_action)
+                                    .color(text_color),
+                            );
+                        });
+                    });
+                record_control(ui, "translation_status", badge.response.rect);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if text_button(
@@ -840,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_pills_disable_llm_modes_for_microsoft_and_trigger_retranslate_for_llm() {
+    fn preset_pills_allow_switching_all_scenarios_including_development() {
         use crate::models::PromptPreset;
 
         let mut config = AppConfig::default();
@@ -849,12 +914,18 @@ mod tests {
         let (tx_ms, mut rx_ms) = tokio::sync::mpsc::unbounded_channel();
         ms_state.tx_command = Some(tx_ms);
         let (mut ms_app, ms_ctx) = interactive_app(config.clone(), ms_state);
-        click_control(&mut ms_app, &ms_ctx, "preset_academic");
+        click_control(&mut ms_app, &ms_ctx, "preset_development");
         assert_eq!(
             ms_app.state_arc_for_test().lock().unwrap().active_preset,
-            PromptPreset::Translate
+            PromptPreset::Development
         );
-        assert!(rx_ms.try_recv().is_err());
+        assert!(matches!(
+            rx_ms.try_recv().unwrap(),
+            GuiCommand::Translate {
+                preset: PromptPreset::Development,
+                ..
+            }
+        ));
 
         config.active_provider = "deepseek".into();
         let mut llm_state = SharedPopupState::new(&config);
@@ -905,5 +976,96 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn keyboard_shortcuts_switch_views_presets_and_escape_cleanly() {
+        use crate::models::PromptPreset;
+
+        let config = AppConfig {
+            active_provider: "anthropic".into(),
+            ..AppConfig::default()
+        };
+        let mut state = SharedPopupState::new(&config);
+        state.edit_text = "neural scaling".into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        let (mut app, ctx) = interactive_app(config, state);
+
+        // Alt+2 switches to Development and triggers translation.
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Num2,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(
+            app.state_arc_for_test().lock().unwrap().active_preset,
+            PromptPreset::Development
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            GuiCommand::Translate {
+                preset: PromptPreset::Development,
+                provider,
+                ..
+            } if provider == "anthropic"
+        ));
+
+        // Ctrl+H opens History view, first Esc returns to Translator, second Esc hides popup.
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::H,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(
+            app.state_arc_for_test().lock().unwrap().active_view,
+            ActiveView::History
+        );
+
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        {
+            let locked = app.state_arc_for_test().lock().unwrap();
+            assert_eq!(locked.active_view, ActiveView::Translator);
+            assert!(locked.is_visible);
+        }
+
+        interaction_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert!(!app.state_arc_for_test().lock().unwrap().is_visible);
     }
 }

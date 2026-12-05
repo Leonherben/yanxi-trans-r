@@ -80,6 +80,35 @@ pub struct ExportFeedback {
     pub path: Option<String>,
 }
 
+/// Draft form state and feedback owned by the Settings view.
+#[derive(Debug, Clone)]
+pub struct SettingsDraft {
+    pub provider: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub stream: bool,
+    pub hotkey: String,
+    pub autostart: bool,
+    pub autostart_feedback: Option<(bool, String)>,
+    pub theme: ThemeMode,
+    pub font_size: f32,
+    pub fallback_to_microsoft: bool,
+    pub test_feedback: Option<(bool, String)>,
+    /// Set by the hotkey registration callback, independently of config saving.
+    pub hotkey_feedback: Option<(bool, String)>,
+}
+
+/// View state owned by the History & Favorites view.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryState {
+    pub entries: Vec<HistoryEntry>,
+    pub only_favorites: bool,
+    pub query: String,
+    pub confirm_clear: bool,
+    pub export_feedback: Option<ExportFeedback>,
+}
+
 #[derive(Clone)]
 pub struct SharedPopupState {
     pub is_visible: bool,
@@ -101,33 +130,16 @@ pub struct SharedPopupState {
     pub target_lang: String,
     pub available_providers: Vec<String>,
 
-    // 视图切换与设置面板状态
+    // 视图切换与子域状态
     pub active_view: ActiveView,
-    pub settings_provider: String,
-    pub settings_api_key: String,
-    pub settings_base_url: String,
-    pub settings_model: String,
-    pub settings_stream: bool,
-    pub settings_hotkey: String,
-    pub settings_autostart: bool,
-    pub autostart_feedback: Option<(bool, String)>,
-    pub settings_theme: ThemeMode,
-    pub settings_font_size: f32,
-    pub settings_fallback_to_microsoft: bool,
-    pub test_feedback: Option<(bool, String)>,
-    /// Set by the hotkey registration callback, independently of config saving.
-    pub hotkey_feedback: Option<(bool, String)>,
+    pub settings: SettingsDraft,
     /// Transient notice shown when the active engine failed and auto-fallback succeeded.
     pub fallback_notice: Option<String>,
 
     // 历史与收藏状态
     pub current_hash_key: Option<String>,
     pub current_is_favorite: bool,
-    pub history_entries: Vec<HistoryEntry>,
-    pub history_only_favorites: bool,
-    pub history_query: String,
-    pub confirm_clear_history: bool,
-    pub export_feedback: Option<ExportFeedback>,
+    pub history: HistoryState,
 
     // 交互与显示
     pub splitter_ratio: f32,
@@ -147,6 +159,7 @@ pub struct SharedPopupState {
     pub last_outside_dismiss_at: Option<Instant>,
     pub outside_dismiss_seq: u64,
     pub is_popup_open_in_ui: bool,
+    pub focus_source_requested: bool,
 }
 
 impl SharedPopupState {
@@ -154,13 +167,10 @@ impl SharedPopupState {
         let active_p = config.active_provider.clone();
         let p_cfg = config.providers.get(&active_p).cloned().unwrap_or_default();
 
-        let mut available = vec![
-            "microsoft".to_string(),
-            "deepseek".to_string(),
-            "openai".to_string(),
-            "zhipu".to_string(),
-            "custom".to_string(),
-        ];
+        let mut available: Vec<String> = crate::translator::BUILTIN_PROVIDERS
+            .iter()
+            .map(|d| d.id.to_string())
+            .collect();
         for k in config.providers.keys() {
             if !available.contains(k) {
                 available.push(k.clone());
@@ -199,27 +209,25 @@ impl SharedPopupState {
             target_lang: config.target_lang.clone(),
             available_providers: available,
             active_view: ActiveView::Translator,
-            settings_provider: active_p,
-            settings_api_key: p_cfg.api_key,
-            settings_base_url: p_cfg.base_url,
-            settings_model: p_cfg.model,
-            settings_stream: p_cfg.stream,
-            settings_hotkey: config.selection.hotkey.clone(),
-            settings_autostart: false,
-            autostart_feedback: None,
-            settings_theme: config.ui.theme,
-            settings_font_size: config.ui.effective_font_size(),
-            settings_fallback_to_microsoft: config.fallback_provider.as_deref() == Some("microsoft"),
-            test_feedback: None,
-            hotkey_feedback: None,
+            settings: SettingsDraft {
+                provider: active_p,
+                api_key: p_cfg.api_key,
+                base_url: p_cfg.base_url,
+                model: p_cfg.model,
+                stream: p_cfg.stream,
+                hotkey: config.selection.hotkey.clone(),
+                autostart: false,
+                autostart_feedback: None,
+                theme: config.ui.theme,
+                font_size: config.ui.effective_font_size(),
+                fallback_to_microsoft: config.fallback_provider.as_deref() == Some("microsoft"),
+                test_feedback: None,
+                hotkey_feedback: None,
+            },
             fallback_notice: None,
             current_hash_key: None,
             current_is_favorite: false,
-            history_entries: Vec::new(),
-            history_only_favorites: false,
-            history_query: String::new(),
-            confirm_clear_history: false,
-            export_feedback: None,
+            history: HistoryState::default(),
             splitter_ratio: config.ui.splitter_ratio.clamp(0.2, 0.8),
             only_translation: false,
             copy_feedback_time: None,
@@ -237,6 +245,7 @@ impl SharedPopupState {
             last_outside_dismiss_at: None,
             outside_dismiss_seq: 0,
             is_popup_open_in_ui: false,
+            focus_source_requested: false,
         }
     }
 
@@ -266,19 +275,13 @@ impl SharedPopupState {
         };
         self.request_repaint();
 
-        let preset = if provider == "microsoft" && self.active_preset.requires_llm() {
-            PromptPreset::Translate
-        } else {
-            self.active_preset
-        };
-
         if let Some(ref tx) = self.tx_command {
             let _ = tx.send(GuiCommand::Translate {
                 text: trimmed.to_string(),
                 source_lang: self.source_lang.clone(),
                 target_lang: self.target_lang.clone(),
                 provider: provider.to_string(),
-                preset,
+                preset: self.active_preset,
             });
         }
     }
@@ -308,7 +311,16 @@ impl SharedPopupState {
             .as_ref()
             .map(|r| r.target_lang.clone())
             .unwrap_or_else(|| {
-                if self.source_lang == "auto" && self.target_lang == "zh-CN" && source == "zh-CN" {
+                if self.target_lang == "auto" {
+                    if source == "zh-CN" {
+                        "en".into()
+                    } else {
+                        "zh-CN".into()
+                    }
+                } else if self.source_lang == "auto"
+                    && self.target_lang == "zh-CN"
+                    && source == "zh-CN"
+                {
                     "en".into()
                 } else {
                     self.target_lang.clone()
@@ -351,7 +363,7 @@ impl SharedPopupState {
     pub fn hide_explicit(&mut self) {
         self.is_visible = false;
         self.active_view = ActiveView::Translator;
-        self.confirm_clear_history = false;
+        self.history.confirm_clear = false;
         self.last_outside_dismiss_at = None;
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
         self.request_repaint();
@@ -360,7 +372,7 @@ impl SharedPopupState {
     pub fn dismiss_from_outside(&mut self, now: Instant) {
         self.is_visible = false;
         self.active_view = ActiveView::Translator;
-        self.confirm_clear_history = false;
+        self.history.confirm_clear = false;
         self.last_outside_dismiss_at = Some(now);
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
         self.request_repaint();
@@ -441,8 +453,8 @@ impl SharedPopupState {
     pub fn request_history_load(&self) {
         if let Some(ref tx) = self.tx_command {
             let _ = tx.send(GuiCommand::LoadHistory {
-                only_favorites: self.history_only_favorites,
-                query: self.history_query.clone(),
+                only_favorites: self.history.only_favorites,
+                query: self.history.query.clone(),
             });
         }
     }
@@ -468,7 +480,7 @@ impl SharedPopupState {
         self.current_is_favorite = entry.is_favorite;
         self.fallback_notice = None;
         self.active_view = ActiveView::Translator;
-        self.confirm_clear_history = false;
+        self.history.confirm_clear = false;
         self.request_repaint();
     }
 
@@ -506,32 +518,32 @@ impl SharedPopupState {
 
     pub fn update_hotkey(&mut self, new_hotkey: &str) {
         let trimmed = new_hotkey.trim().to_lowercase();
-        self.hotkey_feedback = None;
-        self.settings_hotkey = trimmed.clone();
+        self.settings.hotkey_feedback = None;
+        self.settings.hotkey = trimmed.clone();
         if let Some(ref tx) = self.tx_hotkey {
             let _ = tx.send(trimmed);
         }
     }
 
     pub fn load_provider_settings(&mut self, config: &AppConfig, provider_name: &str) {
-        self.settings_provider = provider_name.to_string();
+        self.settings.provider = provider_name.to_string();
         if let Some(cfg) = config.providers.get(provider_name) {
-            self.settings_api_key = cfg.api_key.clone();
-            self.settings_base_url = cfg.base_url.clone();
-            self.settings_model = cfg.model.clone();
-            self.settings_stream = cfg.stream;
+            self.settings.api_key = cfg.api_key.clone();
+            self.settings.base_url = cfg.base_url.clone();
+            self.settings.model = cfg.model.clone();
+            self.settings.stream = cfg.stream;
         } else {
-            self.settings_api_key.clear();
-            self.settings_base_url.clear();
-            self.settings_model.clear();
-            self.settings_stream = true;
+            self.settings.api_key.clear();
+            self.settings.base_url.clear();
+            self.settings.model.clear();
+            self.settings.stream = true;
         }
-        self.settings_hotkey = config.selection.hotkey.clone();
-        self.settings_theme = config.ui.theme;
-        self.settings_font_size = config.ui.effective_font_size();
-        self.settings_fallback_to_microsoft = config.fallback_provider.as_deref() == Some("microsoft");
-        self.autostart_feedback = None;
-        self.test_feedback = None;
+        self.settings.hotkey = config.selection.hotkey.clone();
+        self.settings.theme = config.ui.theme;
+        self.settings.font_size = config.ui.effective_font_size();
+        self.settings.fallback_to_microsoft = config.fallback_provider.as_deref() == Some("microsoft");
+        self.settings.autostart_feedback = None;
+        self.settings.test_feedback = None;
     }
 
     pub fn request_repaint(&self) {
@@ -708,7 +720,7 @@ mod tests {
         let mut state = SharedPopupState::new(&AppConfig::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.tx_command = Some(tx);
-        state.trigger_translate(&"字".repeat(3001));
+        state.trigger_translate(&"字".repeat(crate::selection::MAX_SELECTION_CHARS + 1));
         assert!(matches!(state.status, TranslationStatus::Error { .. }));
         assert!(rx.try_recv().is_err());
     }
@@ -716,12 +728,12 @@ mod tests {
     #[test]
     fn new_hotkey_clears_registration_feedback() {
         let mut state = SharedPopupState::new(&AppConfig::default());
-        assert!(state.hotkey_feedback.is_none());
-        state.hotkey_feedback = Some((true, "old registration".into()));
+        assert!(state.settings.hotkey_feedback.is_none());
+        state.settings.hotkey_feedback = Some((true, "old registration".into()));
         let (tx, rx) = std::sync::mpsc::channel();
         state.tx_hotkey = Some(tx);
         state.update_hotkey(" CTRL+ALT+T ");
-        assert!(state.hotkey_feedback.is_none());
+        assert!(state.settings.hotkey_feedback.is_none());
         assert_eq!(rx.recv().unwrap(), "ctrl+alt+t");
     }
 

@@ -99,14 +99,12 @@ impl SelectionConfig {
 }
 
 pub fn provider_display_name(provider: &str) -> &'static str {
-    match provider {
-        "microsoft" => "微软翻译",
-        "deepseek" => "DeepSeek",
-        "openai" => "OpenAI",
-        "zhipu" => "智谱GLM",
-        "custom" => "本地Ollama",
-        _ => "自定义",
+    if provider == "dictionary" {
+        return "英汉词典";
     }
+    crate::translator::provider_descriptor(provider)
+        .map(|d| d.display_name)
+        .unwrap_or("自定义")
 }
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -180,6 +178,16 @@ pub struct AppConfig {
     pub ui: UIConfig,
     #[serde(default)]
     pub fallback_provider: Option<String>,
+    /// Optional ordered fallback chain (evaluated after `fallback_provider` if both are set).
+    #[serde(default)]
+    pub fallback_providers: Vec<String>,
+    /// Use the hybrid local/online English dictionary when translating a single English word.
+    #[serde(default = "default_word_dictionary")]
+    pub enable_word_dictionary: bool,
+}
+
+fn default_word_dictionary() -> bool {
+    true
 }
 
 fn default_source_lang() -> String {
@@ -189,93 +197,21 @@ fn default_source_lang() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         let mut providers = HashMap::new();
-
-        // 1. 微软官方 Edge/Bing 免 Key 极速通道 (默认推荐)
-        providers.insert(
-            "microsoft".into(),
-            ProviderConfig {
-                name: "microsoft".into(),
-                provider_type: "microsoft".into(),
-                base_url: "https://cn.bing.com".into(),
-                api_key: "".into(),
-                model: "".into(),
-                timeout_seconds: 8.0,
-                system_prompt: "".into(),
-                stream: false,
-            },
-        );
-
-        // 2. DeepSeek 大模型翻译
-        providers.insert(
-            "deepseek".into(),
-            ProviderConfig {
-                name: "deepseek".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: "https://api.deepseek.com/v1".into(),
-                api_key: "".into(),
-                model: "deepseek-chat".into(),
-                timeout_seconds: 15.0,
-                system_prompt: "You are a professional translator. Translate into the target language naturally, concisely and accurately without any markdown wrappers or quotes.".into(),
-                stream: true,
-            },
-        );
-
-        // 3. OpenAI 兼容协议
-        providers.insert(
-            "openai".into(),
-            ProviderConfig {
-                name: "openai".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: "https://api.openai.com/v1".into(),
-                api_key: "".into(),
-                model: "gpt-4o-mini".into(),
-                timeout_seconds: 15.0,
-                system_prompt: "You are a professional translator. Translate into the target language accurately and concisely.".into(),
-                stream: true,
-            },
-        );
-
-        // 4. 智谱 GLM 大模型
-        providers.insert(
-            "zhipu".into(),
-            ProviderConfig {
-                name: "zhipu".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
-                api_key: "".into(),
-                model: "glm-4-flash".into(),
-                timeout_seconds: 15.0,
-                system_prompt:
-                    "You are a professional translator. Translate naturally and concisely.".into(),
-                stream: true,
-            },
-        );
-
-        // 5. 本地 Ollama 模型
-        providers.insert(
-            "custom".into(),
-            ProviderConfig {
-                name: "custom".into(),
-                provider_type: "openai_compatible".into(),
-                base_url: "http://localhost:11434/v1".into(),
-                api_key: "ollama".into(),
-                model: "qwen2.5:1.5b".into(),
-                timeout_seconds: 20.0,
-                system_prompt:
-                    "You are a professional translator. Translate naturally and concisely.".into(),
-                stream: true,
-            },
-        );
+        for desc in crate::translator::BUILTIN_PROVIDERS {
+            providers.insert(desc.id.to_string(), desc.to_default_config());
+        }
 
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             active_provider: "microsoft".into(),
             source_lang: "auto".into(),
-            target_lang: "zh-CN".into(),
+            target_lang: "auto".into(),
             providers,
             selection: SelectionConfig::default(),
             ui: UIConfig::default(),
             fallback_provider: None,
+            fallback_providers: Vec::new(),
+            enable_word_dictionary: default_word_dictionary(),
         }
     }
 }
@@ -380,6 +316,22 @@ impl AppConfig {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// Returns the deduplicated, ordered list of fallback provider IDs for a given primary provider.
+    pub fn fallback_chain_for(&self, primary: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        if let Some(ref single) = self.fallback_provider {
+            if !single.is_empty() && single != primary {
+                chain.push(single.clone());
+            }
+        }
+        for p in &self.fallback_providers {
+            if !p.is_empty() && p != primary && !chain.contains(p) {
+                chain.push(p.clone());
+            }
+        }
+        chain
+    }
 }
 
 #[cfg(test)]
@@ -396,7 +348,7 @@ mod tests {
         assert!(!config.ui.start_hidden);
         assert_eq!(config.active_provider, "microsoft");
         assert_eq!(config.source_lang, "auto");
-        assert_eq!(config.target_lang, "zh-CN");
+        assert_eq!(config.target_lang, "auto");
     }
 }
 

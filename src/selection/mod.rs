@@ -53,7 +53,7 @@ pub enum SelectionEvent {
     },
 }
 
-/// 对捕获的选中文本进行边界清洗与合规性检查
+/// 对捕获的选中文本进行边界清洗与合规性检查（`max_len == 0` 表示不限制最大长度）。
 pub fn sanitize_selection_text(text: &str, min_len: usize, max_len: usize) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -61,7 +61,7 @@ pub fn sanitize_selection_text(text: &str, min_len: usize, max_len: usize) -> Op
     }
 
     let char_count = trimmed.chars().count();
-    if char_count < min_len || char_count > max_len {
+    if char_count < min_len || (max_len > 0 && char_count > max_len) {
         return None;
     }
 
@@ -73,8 +73,8 @@ pub fn sanitize_selection_text(text: &str, min_len: usize, max_len: usize) -> Op
     Some(trimmed.to_string())
 }
 
-/// 手动翻译选区时允许的最大 Unicode 字符数（不是 UTF-8 字节数）。
-pub const MAX_SELECTION_CHARS: usize = 3000;
+/// 防止极端异常剪贴板二进制/日志爆内存的安全上限（不再锁定 3000 字符限制）。
+pub const MAX_SELECTION_CHARS: usize = 100_000;
 
 pub fn validate_selection_text(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
@@ -83,7 +83,7 @@ pub fn validate_selection_text(text: &str) -> Result<String, String> {
     }
     if trimmed.chars().count() > MAX_SELECTION_CHARS {
         return Err(format!(
-            "选中文字过长，请控制在 {MAX_SELECTION_CHARS} 个字符以内"
+            "选中文字超过安全上限（{MAX_SELECTION_CHARS} 字符），请分段翻译"
         ));
     }
     if !trimmed.chars().any(char::is_alphanumeric) {
@@ -210,12 +210,14 @@ mod tests {
 
     #[test]
     fn manual_selection_validation_boundaries() {
+        let long_text = "中".repeat(5000);
+        assert_eq!(validate_selection_text(&long_text), Ok(long_text));
         let at_limit = "中".repeat(MAX_SELECTION_CHARS);
         assert_eq!(validate_selection_text(&at_limit), Ok(at_limit.clone()));
         assert!(
             validate_selection_text(&(at_limit + "文"))
                 .unwrap_err()
-                .contains("3000")
+                .contains(&MAX_SELECTION_CHARS.to_string())
         );
         assert!(validate_selection_text(" \n\t").is_err());
         assert!(validate_selection_text("……？！").is_err());

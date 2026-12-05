@@ -121,7 +121,7 @@ pub(super) fn apply_cold_start_options(
         Some(IpcCommand::ShowHistory) => {
             lock.mark_shown(now);
             lock.active_view = ActiveView::History;
-            lock.confirm_clear_history = false;
+            lock.history.confirm_clear = false;
             lock.request_history_load();
         }
         Some(IpcCommand::TranslateSelection | IpcCommand::TranslateClipboard) => {
@@ -219,7 +219,7 @@ pub(super) fn handle_ipc_command(
         IpcCommand::Toggle => show_or_toggle_from_tray(state, true, |_| {}),
         IpcCommand::ShowHistory => show_or_toggle_from_tray(state, false, |lock| {
             lock.active_view = ActiveView::History;
-            lock.confirm_clear_history = false;
+            lock.history.confirm_clear = false;
             lock.request_history_load();
         }),
         IpcCommand::TranslateSelection | IpcCommand::TranslateClipboard => {

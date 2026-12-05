@@ -1,5 +1,6 @@
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,104 @@ use std::sync::{Arc, Mutex};
 use crate::models::{PromptPreset, TranslationRequest, TranslationResult};
 
 const CACHE_SCHEMA_VERSION: i64 = 2;
+const L1_CAPACITY: usize = 256;
+
+#[derive(Clone)]
+struct L1Entry {
+    result: TranslationResult,
+    is_favorite: bool,
+    last_tick: u64,
+}
+
+#[derive(Default)]
+struct L1Cache {
+    entries: HashMap<String, L1Entry>,
+    /// Deferred access-count increments flushed to SQLite when history is queried.
+    pending_touches: HashMap<String, i64>,
+    tick: u64,
+}
+
+impl L1Cache {
+    fn get(&mut self, hash_key: &str) -> Option<(TranslationResult, bool)> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(hash_key)?;
+        entry.last_tick = tick;
+        *self
+            .pending_touches
+            .entry(hash_key.to_string())
+            .or_insert(0) += 1;
+        let mut res = entry.result.clone();
+        res.from_cache = true;
+        res.latency_ms = 0.0;
+        Some((res, entry.is_favorite))
+    }
+
+    fn insert(&mut self, hash_key: String, mut result: TranslationResult, is_favorite: bool) {
+        self.tick = self.tick.wrapping_add(1);
+        result.from_cache = true;
+        result.latency_ms = 0.0;
+        if !self.entries.contains_key(&hash_key) && self.entries.len() >= L1_CAPACITY {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            hash_key,
+            L1Entry {
+                result,
+                is_favorite,
+                last_tick: self.tick,
+            },
+        );
+    }
+
+    fn update_phonetic(&mut self, hash_key: &str, phonetic: &str) {
+        if let Some(entry) = self.entries.get_mut(hash_key) {
+            entry.result.phonetic = Some(phonetic.to_string());
+        }
+    }
+
+    fn set_favorite(&mut self, hash_key: &str, is_favorite: bool) {
+        if let Some(entry) = self.entries.get_mut(hash_key) {
+            entry.is_favorite = is_favorite;
+        }
+    }
+
+    fn remove(&mut self, hash_key: &str) {
+        self.entries.remove(hash_key);
+        self.pending_touches.remove(hash_key);
+    }
+
+    fn clear_non_favorites(&mut self) {
+        let mut removed = Vec::new();
+        self.entries.retain(|k, v| {
+            if v.is_favorite {
+                true
+            } else {
+                removed.push(k.clone());
+                false
+            }
+        });
+        for k in removed {
+            self.pending_touches.remove(&k);
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+        self.pending_touches.clear();
+    }
+
+    fn drain_pending_touches(&mut self) -> Vec<(String, i64)> {
+        self.pending_touches.drain().collect()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
@@ -27,6 +126,7 @@ pub struct HistoryEntry {
 #[derive(Clone)]
 pub struct SQLiteCache {
     conn: Arc<Mutex<Connection>>,
+    l1: Arc<Mutex<L1Cache>>,
 }
 
 impl SQLiteCache {
@@ -77,6 +177,7 @@ impl SQLiteCache {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            l1: Arc::new(Mutex::new(L1Cache::default())),
         })
     }
 
@@ -194,6 +295,13 @@ impl SQLiteCache {
         );
         let preset_key = req.preset.as_key();
 
+        // 0. L1 内存 LRU 快速命中（微秒级，不触发 SQLite 锁与磁盘写）
+        if let Ok(mut l1) = self.l1.lock() {
+            if let Some((res, is_fav)) = l1.get(&hash_key) {
+                return Some((res, hash_key, is_fav));
+            }
+        }
+
         let conn = self.conn.lock().ok()?;
 
         // 1. 精确哈希键匹配
@@ -233,6 +341,9 @@ impl SQLiteCache {
                 "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                 params![hash_key],
             );
+            if let Ok(mut l1) = self.l1.lock() {
+                l1.insert(hash_key.clone(), res.clone(), is_fav);
+            }
             return Some((res, hash_key, is_fav));
         }
 
@@ -278,6 +389,9 @@ impl SQLiteCache {
                     "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                     params![hk],
                 );
+                if let Ok(mut l1) = self.l1.lock() {
+                    l1.insert(hk.clone(), res.clone(), is_fav);
+                }
                 return Some((res, hk, is_fav));
             }
         }
@@ -330,7 +444,50 @@ impl SQLiteCache {
             return None;
         }
 
+        // Preserve existing favorite/phonetic/detected_lang when seeding L1 after UPSERT.
+        let merged = conn
+            .query_row(
+                "SELECT is_favorite, phonetic, detected_lang FROM translation_cache WHERE hash_key = ?1",
+                params![hash_key],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? != 0,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .ok();
+        if let Ok(mut l1) = self.l1.lock() {
+            let mut cached = res.clone();
+            let is_fav = if let Some((fav, ph, det)) = merged {
+                if cached.phonetic.is_none() {
+                    cached.phonetic = ph;
+                }
+                if cached.detected_lang.is_none() {
+                    cached.detected_lang = det;
+                }
+                fav
+            } else {
+                false
+            };
+            l1.insert(hash_key.clone(), cached, is_fav);
+        }
+
         Some(hash_key)
+    }
+
+    fn flush_pending_touches_locked(&self, conn: &Connection) {
+        let pending = match self.l1.lock() {
+            Ok(mut l1) => l1.drain_pending_touches(),
+            Err(_) => return,
+        };
+        for (hash_key, delta) in pending {
+            let _ = conn.execute(
+                "UPDATE translation_cache SET access_count = access_count + ?2, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
+                params![hash_key, delta],
+            );
+        }
     }
 
     pub fn update_phonetic(&self, hash_key: &str, phonetic: &str) -> Result<(), rusqlite::Error> {
@@ -339,6 +496,9 @@ impl SQLiteCache {
             "UPDATE translation_cache SET phonetic = ?2 WHERE hash_key = ?1",
             params![hash_key, phonetic],
         )?;
+        if let Ok(mut l1) = self.l1.lock() {
+            l1.update_phonetic(hash_key, phonetic);
+        }
         Ok(())
     }
 
@@ -354,6 +514,7 @@ impl SQLiteCache {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
+        self.flush_pending_touches_locked(&conn);
         let trimmed = keyword.trim();
         let limit_i64 = limit as i64;
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HistoryEntry> {
@@ -446,7 +607,11 @@ impl SQLiteCache {
             params![hash_key],
             |row| row.get(0),
         )?;
-        Ok(fav != 0)
+        let is_fav = fav != 0;
+        if let Ok(mut l1) = self.l1.lock() {
+            l1.set_favorite(hash_key, is_fav);
+        }
+        Ok(is_fav)
     }
 
     pub fn delete_entry(&self, hash_key: &str) -> Result<(), rusqlite::Error> {
@@ -455,6 +620,9 @@ impl SQLiteCache {
             "DELETE FROM translation_cache WHERE hash_key = ?1",
             params![hash_key],
         )?;
+        if let Ok(mut l1) = self.l1.lock() {
+            l1.remove(hash_key);
+        }
         Ok(())
     }
 
@@ -465,12 +633,22 @@ impl SQLiteCache {
         } else {
             conn.execute("DELETE FROM translation_cache", [])?
         };
+        if let Ok(mut l1) = self.l1.lock() {
+            if keep_favorites {
+                l1.clear_non_favorites();
+            } else {
+                l1.clear_all();
+            }
+        }
         Ok(affected)
     }
 
     pub fn clear(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM translation_cache", [])?;
+        if let Ok(mut l1) = self.l1.lock() {
+            l1.clear_all();
+        }
         Ok(())
     }
 }
@@ -759,5 +937,34 @@ mod tests {
             TranslationRequest::with_langs("term", "en", "zh-CN").with_preset(PromptPreset::Academic);
         let (hit_ac, _, _) = cache.get_entry(&req_ac, "deepseek").unwrap();
         assert_eq!(hit_ac.phonetic.as_deref(), Some("/ˈæk.ə.dem.ɪk/"));
+    }
+
+    #[test]
+    fn l1_cache_serves_hits_flushes_touches_and_stays_coherent_on_mutations() {
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let req = TranslationRequest::with_langs("latency", "en", "zh-CN");
+        let hk = cache.put(&sample_result("latency", "延迟")).unwrap();
+
+        // Repeated reads hit L1 and accumulate pending touches flushed on list_history().
+        let (first, hk1, fav1) = cache.get_entry(&req, "microsoft").unwrap();
+        assert_eq!(hk1, hk);
+        assert!(!fav1);
+        assert!(first.from_cache);
+        let (_, _, _) = cache.get_entry(&req, "microsoft").unwrap();
+
+        let history = cache.list_history(false, "", 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].access_count, 3);
+
+        // Favorite & phonetic mutations update L1 coherently.
+        assert!(cache.toggle_favorite(&hk).unwrap());
+        cache.update_phonetic(&hk, "/ˈleɪtənsi/").unwrap();
+        let (updated, _, fav2) = cache.get_entry(&req, "microsoft").unwrap();
+        assert!(fav2);
+        assert_eq!(updated.phonetic.as_deref(), Some("/ˈleɪtənsi/"));
+
+        // Delete removes from both L1 and L2.
+        cache.delete_entry(&hk).unwrap();
+        assert!(cache.get_entry(&req, "microsoft").is_none());
     }
 }

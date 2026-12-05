@@ -30,18 +30,18 @@ pub(crate) fn render_history_view(
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if filter_pill(ui, "全部", !lock.history_only_favorites, palette).clicked()
-                    && lock.history_only_favorites
+                if filter_pill(ui, "全部", !lock.history.only_favorites, palette).clicked()
+                    && lock.history.only_favorites
                 {
-                    lock.history_only_favorites = false;
-                    lock.confirm_clear_history = false;
+                    lock.history.only_favorites = false;
+                    lock.history.confirm_clear = false;
                     lock.request_history_load();
                 }
-                if filter_pill(ui, "收藏", lock.history_only_favorites, palette).clicked()
-                    && !lock.history_only_favorites
+                if filter_pill(ui, "收藏", lock.history.only_favorites, palette).clicked()
+                    && !lock.history.only_favorites
                 {
-                    lock.history_only_favorites = true;
-                    lock.confirm_clear_history = false;
+                    lock.history.only_favorites = true;
+                    lock.history.confirm_clear = false;
                     lock.request_history_load();
                 }
 
@@ -49,15 +49,15 @@ pub(crate) fn render_history_view(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if text_button(ui, "返回", false, palette).clicked() {
                         lock.active_view = ActiveView::Translator;
-                        lock.confirm_clear_history = false;
-                        lock.export_feedback = None;
+                        lock.history.confirm_clear = false;
+                        lock.history.export_feedback = None;
                     }
-                    if lock.confirm_clear_history {
+                    if lock.history.confirm_clear {
                         if text_button(ui, "取消", false, palette).clicked() {
-                            lock.confirm_clear_history = false;
+                            lock.history.confirm_clear = false;
                         }
                         if text_button(ui, "确认清空非收藏", true, palette).clicked() {
-                            lock.confirm_clear_history = false;
+                            lock.history.confirm_clear = false;
                             if let Some(ref tx) = lock.tx_command {
                                 let _ = tx.send(GuiCommand::ClearHistory {
                                     keep_favorites: true,
@@ -68,19 +68,19 @@ pub(crate) fn render_history_view(
                         .on_hover_text("清空未收藏的历史记录")
                         .clicked()
                     {
-                        lock.confirm_clear_history = true;
+                        lock.history.confirm_clear = true;
                     }
                 });
             });
 
             let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut lock.history_query)
+                egui::TextEdit::singleline(&mut lock.history.query)
                     .hint_text("搜索历史原文或译文…")
                     .font(egui::FontId::proportional(palette.fs_action))
                     .desired_width(f32::INFINITY),
             );
             if search_resp.changed() {
-                lock.confirm_clear_history = false;
+                lock.history.confirm_clear = false;
                 lock.request_history_load();
             }
 
@@ -116,7 +116,7 @@ pub(crate) fn render_history_view(
                 }
             });
 
-            if let Some(fb) = lock.export_feedback.clone() {
+            if let Some(fb) = lock.history.export_feedback.clone() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let msg_color = if fb.ok { palette.ok } else { palette.err };
@@ -136,7 +136,7 @@ pub(crate) fn render_history_view(
                 });
             }
 
-            let entries = lock.history_entries.clone();
+            let entries = lock.history.entries.clone();
             let mut restore_entry: Option<HistoryEntry> = None;
             let mut toggle_fav_key: Option<String> = None;
             let mut delete_key: Option<String> = None;
@@ -150,9 +150,9 @@ pub(crate) fn render_history_view(
                 .show(ui, |ui| {
                     if entries.is_empty() {
                         ui.add_space(12.0);
-                        let empty_msg = if lock.history_only_favorites {
+                        let empty_msg = if lock.history.only_favorites {
                             "暂无收藏记录"
-                        } else if !lock.history_query.trim().is_empty() {
+                        } else if !lock.history.query.trim().is_empty() {
                             "未找到匹配的历史记录"
                         } else {
                             "暂无翻译历史"
@@ -391,13 +391,13 @@ mod tests {
         let config = AppConfig::default();
         let mut state = SharedPopupState::new(&config);
         state.active_view = ActiveView::History;
-        state.history_entries = vec![sample_entry()];
+        state.history.entries = vec![sample_entry()];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.tx_command = Some(tx);
         let (mut app, ctx) = interactive_app(config, state);
 
         click_control(&mut app, &ctx, "清空");
-        assert!(app.state_arc_for_test().lock().unwrap().confirm_clear_history);
+        assert!(app.state_arc_for_test().lock().unwrap().history.confirm_clear);
         assert!(rx.try_recv().is_err());
 
         click_control(&mut app, &ctx, "确认清空非收藏");
@@ -476,7 +476,7 @@ mod tests {
         let config = AppConfig::default();
         let mut state = SharedPopupState::new(&config);
         state.active_view = ActiveView::History;
-        state.export_feedback = Some(ExportFeedback {
+        state.history.export_feedback = Some(ExportFeedback {
             ok: true,
             message: "已导出 2 条至 yanxi-favorites.md".into(),
             path: Some("/tmp/yanxi-favorites.md".into()),

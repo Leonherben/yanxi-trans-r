@@ -4,7 +4,12 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::config::ProviderConfig;
-use crate::models::{PromptPreset, TranslationRequest, TranslationResult};
+use crate::models::{TranslationRequest, TranslationResult};
+use crate::translator::prompts::build_llm_prompts;
+use crate::translator::sse::{SseLineDecoder, truncate_error_body};
+use crate::translator::{
+    BoxFuture, DeltaCallback, EngineCapabilities, EngineError, TranslationEngine,
+};
 
 pub struct OpenAICompatibleTranslator {
     config: ProviderConfig,
@@ -17,46 +22,6 @@ enum SseEvent {
     Ignore,
     Done,
     Delta(String),
-}
-
-#[derive(Default)]
-struct SseLineDecoder {
-    buf: Vec<u8>,
-}
-
-impl SseLineDecoder {
-    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(chunk);
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for (idx, &b) in self.buf.iter().enumerate() {
-            if b == b'\n' {
-                let mut slice = &self.buf[start..idx];
-                if slice.ends_with(b"\r") {
-                    slice = &slice[..slice.len() - 1];
-                }
-                lines.push(String::from_utf8_lossy(slice).into_owned());
-                start = idx + 1;
-            }
-        }
-        if start > 0 {
-            self.buf.drain(..start);
-        }
-        lines
-    }
-
-    fn finish(&mut self) -> Option<String> {
-        if self.buf.is_empty() {
-            return None;
-        }
-        let mut slice = self.buf.as_slice();
-        if slice.ends_with(b"\r") {
-            slice = &slice[..slice.len() - 1];
-        }
-        let line = String::from_utf8_lossy(slice).into_owned();
-        self.buf.clear();
-        Some(line)
-    }
 }
 
 fn parse_sse_data_line(line: &str) -> SseEvent {
@@ -135,48 +100,7 @@ impl OpenAICompatibleTranslator {
     }
 
     fn build_messages(&self, req: &TranslationRequest) -> Vec<Value> {
-        let clean = req.clean_text();
-        let (system_prompt, mut prompt) = match req.preset {
-            PromptPreset::Translate => (
-                self.config.system_prompt.clone(),
-                format!(
-                    "Please translate the following text from {} into {}.\nOriginal text:\n{}",
-                    req.source_lang, req.target_lang, clean
-                ),
-            ),
-            PromptPreset::Academic => (
-                "You are an academic translator and technical editor. Produce accurate, formal, concise scholarly prose in the requested target language while preserving domain terminology. Output ONLY the translated text without greetings or conversational filler.".to_string(),
-                format!(
-                    "Translate the following academic/technical text from {} into {} with precise terminology and formal scholarly register:\n\n{}",
-                    req.source_lang, req.target_lang, clean
-                ),
-            ),
-            PromptPreset::Polish => {
-                let target_desc = if req.target_lang == "auto" {
-                    "its original language".to_string()
-                } else {
-                    req.target_lang.clone()
-                };
-                (
-                    "You are a native-level writing editor. Improve clarity, natural phrasing, and flow while preserving the exact original meaning. Output ONLY the polished text without explanations or quotes.".to_string(),
-                    format!(
-                        "Polish and refine the following text into natural, idiomatic {target_desc} (translate first if needed while preserving meaning):\n\n{clean}"
-                    ),
-                )
-            }
-            PromptPreset::Explain => (
-                "You are a bilingual terminology and language tutor. Reply in the requested target language using concise Markdown (core meaning, brief etymology/domain context if helpful, and 1-2 short example sentences). Be concise and structured.".to_string(),
-                format!(
-                    "Explain the meaning, domain usage, and nuance of the following text in {}:\n\n{}",
-                    req.target_lang, clean
-                ),
-            ),
-        };
-
-        if let Some(ref ctx) = req.context {
-            prompt.push_str(&format!("\n\nContext information for reference:\n{ctx}"));
-        }
-
+        let (system_prompt, prompt) = build_llm_prompts(&self.config.system_prompt, req);
         vec![
             serde_json::json!({
                 "role": "system",
@@ -430,6 +354,41 @@ impl OpenAICompatibleTranslator {
     }
 }
 
+impl TranslationEngine for OpenAICompatibleTranslator {
+    fn provider_type(&self) -> &'static str {
+        "openai_compatible"
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            streaming: true,
+            llm_presets: true,
+            requires_api_key: true,
+        }
+    }
+
+    fn translate<'a>(
+        &'a self,
+        req: &'a TranslationRequest,
+    ) -> BoxFuture<'a, Result<TranslationResult, EngineError>> {
+        Box::pin(OpenAICompatibleTranslator::translate(self, req))
+    }
+
+    fn translate_stream<'a>(
+        &'a self,
+        req: &'a TranslationRequest,
+        on_delta: DeltaCallback<'a>,
+    ) -> BoxFuture<'a, Result<TranslationResult, EngineError>> {
+        Box::pin(OpenAICompatibleTranslator::translate_stream(
+            self, req, on_delta,
+        ))
+    }
+
+    fn test_connection<'a>(&'a self) -> BoxFuture<'a, (bool, String)> {
+        Box::pin(OpenAICompatibleTranslator::test_connection(self))
+    }
+}
+
 fn extract_message_content(body: &Value) -> Option<&str> {
     body.get("choices")
         .and_then(|c| c.as_array())
@@ -439,18 +398,10 @@ fn extract_message_content(body: &Value) -> Option<&str> {
         .and_then(|c| c.as_str())
 }
 
-/// 截断错误响应体用于展示，按字符边界切割以避免多字节 UTF-8 造成 panic
-fn truncate_error_body(err_text: &str) -> String {
-    if err_text.chars().count() > 200 {
-        format!("{}...", err_text.chars().take(200).collect::<String>())
-    } else {
-        err_text.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::PromptPreset;
 
     #[test]
     fn test_truncate_short_body_unchanged() {
@@ -542,6 +493,15 @@ mod tests {
             "Hello", "en", "zh-CN",
         ));
         assert_eq!(translate_msgs[0]["content"], "Custom translate prompt");
+
+        let dev_msgs = translator.build_messages(
+            &TranslationRequest::with_langs("unwrap_or_else panics", "en", "zh-CN")
+                .with_preset(PromptPreset::Development),
+        );
+        assert!(dev_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("software engineer"));
 
         let academic_msgs = translator.build_messages(
             &TranslationRequest::with_langs("Attention is all you need", "en", "zh-CN")

@@ -1,6 +1,6 @@
 [package]
 name = "yanxi-trans-r"
-version = "0.8.0-rc.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["LeonHerben <herberten16@gmail.com>"]
@@ -16,14 +16,13 @@ path = "src/main.rs"
 arboard = "3.6.1"
 dirs = "5.0.1"
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-regex = "1.11.1"
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
 rusqlite = { version = "0.33.0", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.10.8"
 skrifa = { version = "0.44.0", default-features = false }
-tokio = { version = "1.43.0", features = ["full"] }
+tokio = { version = "1.43.0", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 
 [build-dependencies]
 winresource = "0.1.34"
@@ -31,7 +30,7 @@ winresource = "0.1.34"
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3"
 png = "0.18"
-x11rb = { version = "0.14.0", features = ["all-extensions"] }
+x11rb = { version = "0.14.0", features = ["xfixes", "xinput"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -57,3 +56,9 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

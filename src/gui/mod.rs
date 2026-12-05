@@ -15,7 +15,7 @@ use crate::single_instance::{InstanceCheck, IpcCommand, SingleInstance};
 use controller::{apply_hotkey_selection, handle_worker_events};
 pub use ipc::{CliAction, StartupOptions, help_text, parse_cli_args};
 use ipc::{apply_cold_start_options, handle_ipc_command, prefetch_for_cold_start};
-use platform::{ScreenMetrics, WindowMoveRequest};
+use platform::ScreenMetrics;
 pub use platform::{default_window_size, default_window_size_for_dpi};
 use popup::PopupApp;
 use state::{ActiveView, GuiCommand, SharedPopupState};
@@ -87,7 +87,11 @@ pub fn run_gui_with_options(
     }
 
     // 3. 启动划词监听器 (X11 XFixes)
-    let listener = create_selection_listener(config.selection.debounce_ms, 1, 3000);
+    let listener = create_selection_listener(
+        config.selection.debounce_ms,
+        1,
+        crate::selection::MAX_SELECTION_CHARS,
+    );
     listener.start(tx_sel)?;
 
     // 4. 构建 Tokio 运行时（托盘、IPC 异步抓词与后台翻译共享）
@@ -117,88 +121,15 @@ pub fn run_gui_with_options(
             while hk_rx.recv().is_ok() {
                 while hk_rx.try_recv().is_ok() {}
                 let selection = crate::selection::get_current_selection();
-                #[cfg(windows)]
-                let win32_cursor_area =
-                    platform::win32_window::cursor_pos_win32().map(|(px, py)| {
-                        let (ox, oy, s_w, s_h) =
-                            platform::win32_window::monitor_work_area_for_point(px, py);
-                        (px, py, ox, oy, s_w, s_h)
-                    });
+                let cursor_ctx = platform::capture_hotkey_cursor_context();
 
-                let snapshot = if let Ok(mut lock) = state_hotkey.lock() {
+                let plan = state_hotkey.lock().ok().map(|mut lock| {
                     apply_hotkey_selection(&mut lock, selection.as_deref());
-                    let (x11_move, x11_raise): (Option<WindowMoveRequest<u32>>, Option<u32>) =
-                        if lock.is_visible && !lock.is_pinned {
-                            lock.should_update_pos = true;
-                            #[cfg(target_os = "linux")]
-                            {
-                                platform::x11_window::prepare_hotkey_follow_x11(&mut lock)
-                            }
-                            #[cfg(windows)]
-                            {
-                                if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
-                                    lock.screen_origin = (ox, oy);
-                                    lock.screen_size = (s_w, s_h);
-                                    lock.cursor_pos = (px, py);
-                                    let (win_w, win_h) = lock.window_size;
-                                    let target_pos = SharedPopupState::compute_target_pos_in_bounds(
-                                        px,
-                                        py,
-                                        win_w,
-                                        win_h,
-                                        (ox, oy, s_w, s_h),
-                                    );
-                                    lock.window_pos = Some(target_pos);
-                                }
-                                (None, None)
-                            }
-                            #[cfg(not(any(target_os = "linux", windows)))]
-                            {
-                                (None, None)
-                            }
-                        } else {
-                            (None, None)
-                        };
-                    if lock.is_visible {
-                        lock.pending_win32_show = Some(true);
-                    }
-                    Some((
-                        lock.is_visible,
-                        lock.win32_hwnd,
-                        x11_move,
-                        x11_raise,
-                        lock.ctx.clone(),
-                    ))
-                } else {
-                    None
-                };
+                    platform::prepare_hotkey_follow(&mut lock, cursor_ctx)
+                });
 
-                if let Some((is_visible, win32_hwnd, x11_move, x11_raise, ctx)) = snapshot {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Some(req) = x11_move {
-                            platform::x11_window::move_resize_x11(
-                                req.handle,
-                                req.pos.0 as i32,
-                                req.pos.1 as i32,
-                                req.size.0 as u32,
-                                req.size.1 as u32,
-                            );
-                        }
-                        if let Some(win) = x11_raise {
-                            platform::x11_window::raise_window_x11(win);
-                        }
-                    }
-                    #[cfg(windows)]
-                    if is_visible {
-                        if let Some(hwnd) = win32_hwnd {
-                            platform::win32_window::wake_win32_window(hwnd);
-                        }
-                    }
-                    let _ = (is_visible, win32_hwnd, x11_move, x11_raise);
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
+                if let Some(plan) = plan {
+                    platform::execute_hotkey_follow(plan);
                 }
             }
         });
@@ -226,7 +157,7 @@ pub fn run_gui_with_options(
             };
             platform::update_tray_tooltip(tray_hotkey_status.as_ref(), tip);
             if let Ok(mut lock) = state_hotkey_status.lock() {
-                lock.hotkey_feedback = Some((ok, message));
+                lock.settings.hotkey_feedback = Some((ok, message));
                 lock.request_repaint();
             }
         },
@@ -422,14 +353,14 @@ fn build_system_tray(
         on_history: Arc::new(move || {
             show_or_toggle_from_tray(&state_history, false, |lock| {
                 lock.active_view = ActiveView::History;
-                lock.confirm_clear_history = false;
+                lock.history.confirm_clear = false;
                 lock.request_history_load();
             });
         }),
         on_settings: Arc::new(move || {
             show_or_toggle_from_tray(&state_settings, false, |lock| {
                 lock.active_view = ActiveView::Settings;
-                lock.confirm_clear_history = false;
+                lock.history.confirm_clear = false;
                 if let Some(ref tx) = lock.tx_command {
                     let _ = tx.send(GuiCommand::OpenSettings);
                 }
