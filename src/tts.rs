@@ -220,10 +220,7 @@ pub(crate) fn is_valid_audio_payload(content_type: Option<&str>, bytes: &[u8]) -
         }
     }
     let trimmed = bytes.trim_ascii_start();
-    if trimmed.starts_with(b"<") || trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
-        return false;
-    }
-    true
+    !(trimmed.starts_with(b"<") || trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
 }
 
 /// 播放指定语种文本的真人发音。
