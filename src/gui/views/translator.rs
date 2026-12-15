@@ -149,13 +149,13 @@ pub(crate) fn render_translator_view(
             config.ui.splitter_ratio = lock.splitter_ratio;
         } else {
             *is_resizing_splitter = false;
-            let _ = config.save();
+            super::persist_ui_config(lock, config);
         }
     }
     if splitter_resp.double_clicked() {
         lock.splitter_ratio = crate::config::UIConfig::default().splitter_ratio;
         config.ui.splitter_ratio = lock.splitter_ratio;
-        let _ = config.save();
+        super::persist_ui_config(lock, config);
     }
     ui.painter().hline(
         (content.left() + 12.0)..=(content.right() - 12.0),

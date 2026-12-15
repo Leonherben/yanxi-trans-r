@@ -78,8 +78,7 @@ pub(crate) fn render_header_bar(
                         // swap_languages already updated state, so persist explicitly.
                         config.source_lang = source_lang.clone();
                         config.target_lang = target_lang.clone();
-                        let _ = config.save();
-                        sync_worker_config(lock, config);
+                        persist_ui_config(lock, config);
                     }
                     if language_selector(ui, "target", &mut target_lang, true, palette).changed() {
                         events.trigger_retranslate = true;
@@ -179,14 +178,12 @@ pub(crate) fn render_header_bar(
     if source_lang != lock.source_lang {
         lock.source_lang = source_lang.clone();
         config.source_lang = source_lang;
-        let _ = config.save();
-        sync_worker_config(lock, config);
+        persist_ui_config(lock, config);
     }
     if target_lang != lock.target_lang {
         lock.target_lang = target_lang.clone();
         config.target_lang = target_lang;
-        let _ = config.save();
-        sync_worker_config(lock, config);
+        persist_ui_config(lock, config);
     }
 
     events
@@ -283,13 +280,17 @@ pub(crate) fn footer_row(
     );
 }
 
-pub(crate) fn sync_worker_config(state: &SharedPopupState, config: &AppConfig) {
+pub(crate) fn sync_worker_config(state: &SharedPopupState, config: &mut AppConfig) {
+    // Keep selection mode aligned with the latest SharedPopupState (e.g. tray mode switches)
+    // so unrelated GUI saves never clobber a tray selection-mode change.
+    config.selection.set_mode(state.selection_mode);
     if let Some(tx) = &state.tx_command {
         let _ = tx.send(GuiCommand::SaveConfig(config.clone()));
     }
 }
 
-pub(crate) fn persist_ui_config(state: &SharedPopupState, config: &AppConfig) {
+pub(crate) fn persist_ui_config(state: &SharedPopupState, config: &mut AppConfig) {
+    config.selection.set_mode(state.selection_mode);
     if state.tx_command.is_some() {
         sync_worker_config(state, config);
     } else if !cfg!(test) {

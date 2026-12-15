@@ -386,15 +386,45 @@ pub(crate) async fn handle_worker_events(
                             crate::tts::play_speech(&text, voice).await;
                         });
                     }
-                    GuiCommand::SaveConfig(new_cfg) => {
-                        let _ = new_cfg.save();
+                    GuiCommand::SaveConfig(mut new_cfg) => {
+                        if config.read_only_fallback {
+                            new_cfg.read_only_fallback = true;
+                        }
+                        if let Err(err) = new_cfg.save() {
+                            eprintln!("[Yanxi] 配置自动保存跳过/失败: {err}");
+                        } else {
+                            println!("[Yanxi] 💾 配置已成功保存至磁盘");
+                        }
                         let mode = new_cfg.selection.get_mode();
                         if let Ok(mut lock) = state.lock() {
                             lock.set_selection_mode(mode);
                         }
                         platform::update_tray_mode(tray_handle.as_ref(), mode);
                         config = new_cfg;
-                        println!("[Yanxi] 💾 配置已成功保存至磁盘");
+                    }
+                    GuiCommand::SaveConfigWithFeedback(mut new_cfg) => {
+                        new_cfg.read_only_fallback = false;
+                        let save_res = new_cfg.save();
+                        let mode = new_cfg.selection.get_mode();
+                        if let Ok(mut lock) = state.lock() {
+                            lock.set_selection_mode(mode);
+                            match &save_res {
+                                Ok(()) => {
+                                    lock.settings.test_feedback =
+                                        Some((true, "配置保存成功".into()));
+                                }
+                                Err(error) => {
+                                    lock.settings.test_feedback =
+                                        Some((false, format!("配置保存失败：{error}")));
+                                }
+                            }
+                            lock.request_repaint();
+                        }
+                        if save_res.is_ok() {
+                            platform::update_tray_mode(tray_handle.as_ref(), mode);
+                            config = new_cfg;
+                            println!("[Yanxi] 💾 配置已成功保存至磁盘");
+                        }
                     }
                     GuiCommand::CommitHotkey(hotkey) => {
                         config.selection.hotkey = hotkey;
@@ -475,18 +505,51 @@ pub(crate) async fn handle_worker_events(
                         }
                     }
                     GuiCommand::ToggleFavorite { hash_key } => {
-                        if let Ok(new_fav) = cache.toggle_favorite(&hash_key) {
-                            reload_history_entries(&cache, &state, Some((Some(&hash_key), new_fav)));
+                        match cache.toggle_favorite(&hash_key) {
+                            Ok(new_fav) => {
+                                reload_history_entries(
+                                    &cache,
+                                    &state,
+                                    HistoryMutation::FavoriteToggled {
+                                        hash_key: &hash_key,
+                                        is_favorite: new_fav,
+                                    },
+                                );
+                            }
+                            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                                reload_history_entries(
+                                    &cache,
+                                    &state,
+                                    HistoryMutation::Deleted {
+                                        hash_key: Some(&hash_key),
+                                        keep_favorites: false,
+                                    },
+                                );
+                            }
+                            Err(_) => {}
                         }
                     }
                     GuiCommand::DeleteHistoryEntry { hash_key } => {
                         let _ = cache.delete_entry(&hash_key);
-                        reload_history_entries(&cache, &state, Some((Some(&hash_key), false)));
+                        reload_history_entries(
+                            &cache,
+                            &state,
+                            HistoryMutation::Deleted {
+                                hash_key: Some(&hash_key),
+                                keep_favorites: false,
+                            },
+                        );
                     }
                     GuiCommand::ClearHistory { keep_favorites } => {
                         let _ = cache.clear_history(keep_favorites);
-                        let fav_update = (!keep_favorites).then_some((None, false));
-                        reload_history_entries(&cache, &state, fav_update);
+                        reload_history_entries(
+                            &cache,
+                            &state,
+                            HistoryMutation::Deleted {
+                                hash_key: None,
+                                keep_favorites,
+                            },
+                        );
                     }
                     GuiCommand::ExportFavorites { format } => {
                         let favorites = cache.list_history(true, "", 1000);
@@ -575,10 +638,21 @@ pub(crate) async fn handle_worker_events(
     }
 }
 
+enum HistoryMutation<'a> {
+    FavoriteToggled {
+        hash_key: &'a str,
+        is_favorite: bool,
+    },
+    Deleted {
+        hash_key: Option<&'a str>,
+        keep_favorites: bool,
+    },
+}
+
 fn reload_history_entries(
     cache: &SQLiteCache,
     state: &Arc<Mutex<SharedPopupState>>,
-    fav_update: Option<(Option<&str>, bool)>,
+    mutation: HistoryMutation<'_>,
 ) {
     let filter = state
         .lock()
@@ -590,9 +664,32 @@ fn reload_history_entries(
     let entries = cache.list_history(only_favorites, &query, 100);
     if let Ok(mut lock) = state.lock() {
         lock.history.entries = entries;
-        if let Some((target_hk, new_fav)) = fav_update {
-            if target_hk.is_none() || lock.current_hash_key.as_deref() == target_hk {
-                lock.current_is_favorite = new_fav;
+        match mutation {
+            HistoryMutation::FavoriteToggled {
+                hash_key,
+                is_favorite,
+            } => {
+                if lock.current_hash_key.as_deref() == Some(hash_key) {
+                    lock.current_is_favorite = is_favorite;
+                }
+            }
+            HistoryMutation::Deleted {
+                hash_key: Some(deleted_hk),
+                ..
+            } => {
+                if lock.current_hash_key.as_deref() == Some(deleted_hk) {
+                    lock.current_hash_key = None;
+                    lock.current_is_favorite = false;
+                }
+            }
+            HistoryMutation::Deleted {
+                hash_key: None,
+                keep_favorites,
+            } => {
+                if !keep_favorites || !lock.current_is_favorite {
+                    lock.current_hash_key = None;
+                    lock.current_is_favorite = false;
+                }
             }
         }
         lock.request_repaint();
@@ -753,5 +850,67 @@ mod tests {
         assert!(state.should_skip_late_auto_selection("World", t0 + Duration::from_millis(600)));
         assert!(!state.should_skip_late_auto_selection("Other", t0 + Duration::from_millis(600)));
         assert!(!state.should_skip_late_auto_selection("World", t0 + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn deleting_or_clearing_current_history_entry_invalidates_current_hash_key() {
+        use crate::models::{PromptPreset, TranslationResult};
+        use rusqlite::Connection;
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let res = TranslationResult {
+            original_text: "ephemeral".into(),
+            translated_text: "短暂的".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            provider: "microsoft".into(),
+            latency_ms: 1.0,
+            from_cache: false,
+            phonetic: None,
+            detected_lang: Some("en".into()),
+            preset: PromptPreset::Translate,
+        };
+        let hk = cache.put(&res).unwrap();
+
+        let state = Arc::new(Mutex::new(SharedPopupState::new(&AppConfig::default())));
+        {
+            let mut lock = state.lock().unwrap();
+            lock.current_hash_key = Some(hk.clone());
+            lock.current_is_favorite = true;
+        }
+
+        // Deleting the current entry clears both current_hash_key and current_is_favorite.
+        cache.delete_entry(&hk).unwrap();
+        reload_history_entries(
+            &cache,
+            &state,
+            HistoryMutation::Deleted {
+                hash_key: Some(&hk),
+                keep_favorites: false,
+            },
+        );
+        {
+            let lock = state.lock().unwrap();
+            assert!(lock.current_hash_key.is_none());
+            assert!(!lock.current_is_favorite);
+        }
+
+        // Clearing non-favorites clears non-favorite current_hash_key, while keeping favorites.
+        let hk2 = cache.put(&res).unwrap();
+        {
+            let mut lock = state.lock().unwrap();
+            lock.current_hash_key = Some(hk2.clone());
+            lock.current_is_favorite = false;
+        }
+        cache.clear_history(true).unwrap();
+        reload_history_entries(
+            &cache,
+            &state,
+            HistoryMutation::Deleted {
+                hash_key: None,
+                keep_favorites: true,
+            },
+        );
+        assert!(state.lock().unwrap().current_hash_key.is_none());
     }
 }

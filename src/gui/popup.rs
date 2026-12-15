@@ -213,7 +213,7 @@ impl PopupApp {
         self.config.ui.pinned = lock.is_pinned;
         self.config.ui.pinned_pos = lock.window_pos;
         self.config.ui.pinned_size = Some(lock.window_size);
-        views::persist_ui_config(lock, &self.config);
+        views::persist_ui_config(lock, &mut self.config);
     }
 
     fn process_keyboard_shortcuts(
@@ -349,7 +349,7 @@ impl PopupApp {
                 lock.swap_languages();
                 self.config.source_lang = lock.source_lang.clone();
                 self.config.target_lang = lock.target_lang.clone();
-                let _ = self.config.save();
+                views::persist_ui_config(lock, &mut self.config);
                 actions.trigger_retranslate = true;
             }
             if cmd_focus_source {
@@ -773,7 +773,7 @@ impl PopupApp {
                 if lock.is_pinned {
                     self.config.ui.pinned_pos = lock.window_pos;
                     self.config.ui.pinned_size = Some(lock.window_size);
-                    views::persist_ui_config(lock, &self.config);
+                    views::persist_ui_config(lock, &mut self.config);
                 }
                 self.active_resize = None;
             }
@@ -833,7 +833,7 @@ impl PopupApp {
         } else if (self.drag_anchor.take().is_some() || header.drag_stopped) && lock.is_pinned {
             self.config.ui.pinned_pos = lock.window_pos;
             self.config.ui.pinned_size = Some(lock.window_size);
-            views::persist_ui_config(lock, &self.config);
+            views::persist_ui_config(lock, &mut self.config);
         }
     }
 }

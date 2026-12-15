@@ -351,6 +351,7 @@ mod tests {
             provider: "microsoft".into(),
             preset: crate::models::PromptPreset::Translate,
             phonetic: None,
+            detected_lang: Some("en".into()),
             latency_ms: 15.0,
             is_favorite: true,
             last_accessed_at: "2026-11-29 12:00:00".into(),

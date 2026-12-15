@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -184,6 +186,9 @@ pub struct AppConfig {
     /// Use the hybrid local/online English dictionary when translating a single English word.
     #[serde(default = "default_word_dictionary")]
     pub enable_word_dictionary: bool,
+    /// Set when `config.json` failed to read or parse so routine auto-saves never overwrite it.
+    #[serde(skip)]
+    pub read_only_fallback: bool,
 }
 
 fn default_word_dictionary() -> bool {
@@ -212,6 +217,7 @@ impl Default for AppConfig {
             fallback_provider: None,
             fallback_providers: Vec::new(),
             enable_word_dictionary: default_word_dictionary(),
+            read_only_fallback: false,
         }
     }
 }
@@ -269,43 +275,111 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                if let Err(err) = ensure_unix_0600(path) {
+                    eprintln!("⚠️ 无法收紧配置文件权限为 0600 ({}): {err}", path.display());
+                }
                 match Self::parse_and_migrate(&content) {
                     Ok((config, needs_save)) => {
                         if needs_save {
-                            let _ = config.save();
+                            let _ = config.save_to_path(path);
                         }
-                        return config;
+                        config
                     }
                     Err(e) => {
                         let backup = path.with_extension("json.bak");
-                        let _ = fs::copy(&path, &backup);
-                        eprintln!(
-                            "⚠️ 配置文件解析失败: {e}；原文件已备份至 {}，本次将使用默认配置且不会覆盖原文件。",
-                            backup.display()
-                        );
-                        return Self::default();
+                        match fs::copy(path, &backup) {
+                            Ok(_) => eprintln!(
+                                "⚠️ 配置文件解析失败: {e}；原文件已备份至 {}，本次将使用只读默认配置且不会覆盖原文件。",
+                                backup.display()
+                            ),
+                            Err(copy_err) => eprintln!(
+                                "⚠️ 配置文件解析失败: {e}；备份至 {} 失败 ({copy_err})，本次将使用只读默认配置且不会覆盖原文件。",
+                                backup.display()
+                            ),
+                        }
+                        Self {
+                            read_only_fallback: true,
+                            ..Self::default()
+                        }
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let default_config = Self::default();
+                let _ = default_config.save_to_path(path);
+                default_config
+            }
+            Err(e) => {
+                let backup = path.with_extension("json.bak");
+                if fs::copy(path, &backup).is_ok() {
+                    eprintln!(
+                        "⚠️ 配置文件读取失败: {e}；原文件已备份至 {}，本次将使用只读默认配置且不会覆盖原文件。",
+                        backup.display()
+                    );
+                } else {
+                    eprintln!(
+                        "⚠️ 配置文件读取失败: {e}；本次将使用只读默认配置且不会覆盖原文件。"
+                    );
+                }
+                Self {
+                    read_only_fallback: true,
+                    ..Self::default()
+                }
+            }
         }
-        let default_config = Self::default();
-        let _ = default_config.save();
-        default_config
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::config_path();
+        self.save_to_path(&path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if self.read_only_fallback {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "配置文件处于只读回退模式，已阻止自动覆盖损坏的原文件",
+            ));
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = path.with_file_name(format!(".{base_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            ensure_unix_0600(&tmp_path)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
         Ok(())
     }
@@ -476,4 +550,67 @@ mod ui_compatibility_tests {
         assert_eq!(parsed.ui.theme, ThemeMode::System);
         assert!(parsed.fallback_provider.is_none());
     }
+
+    #[test]
+    fn atomic_save_sets_0600_and_broken_or_non_utf8_config_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("yanxi_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // 1. Atomic save creates valid config with 0o600 permissions on Unix
+        let cfg = AppConfig {
+            fallback_provider: Some("openai".into()),
+            ..AppConfig::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Relax permissions, then verify load tightens them back to 0o600
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let loaded = AppConfig::load_from_path(&path);
+        assert!(!loaded.read_only_fallback);
+        assert_eq!(loaded.fallback_provider.as_deref(), Some("openai"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. Broken JSON enters read_only_fallback and routine save refuses to overwrite
+        fs::write(&path, "{ broken json").unwrap();
+        let broken_loaded = AppConfig::load_from_path(&path);
+        assert!(broken_loaded.read_only_fallback);
+        assert!(broken_loaded.save_to_path(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken json");
+        assert!(path.with_extension("json.bak").exists());
+
+        // 3. Invalid UTF-8 also enters read_only_fallback and is not overwritten
+        let raw_bad_utf8 = [0xff_u8, 0xfe, 0x00, 0x01];
+        fs::write(&path, raw_bad_utf8).unwrap();
+        let bad_utf8_loaded = AppConfig::load_from_path(&path);
+        assert!(bad_utf8_loaded.read_only_fallback);
+        assert!(bad_utf8_loaded.save_to_path(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw_bad_utf8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn ensure_unix_0600(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }

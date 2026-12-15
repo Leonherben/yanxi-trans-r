@@ -3,7 +3,8 @@ use eframe::egui;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState};
 use crate::gui::views::{
-    mode_label, provider_badge, setting_label, status_dot, sync_worker_config, text_button,
+    mode_label, persist_ui_config, provider_badge, record_control, setting_label, status_dot,
+    text_button,
     theme::{ThemePalette, theme_mode_label},
 };
 use crate::translator::{capabilities_for_type, provider_descriptor};
@@ -78,8 +79,7 @@ pub(crate) fn render_settings_view(
                             lock.load_provider_settings(config, &cur_sel_p);
                             lock.active_provider = cur_sel_p.clone();
                             config.active_provider = cur_sel_p.clone();
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            persist_ui_config(lock, config);
                             let text = lock.edit_text.clone();
                             if !text.trim().is_empty() {
                                 lock.trigger_translate(&text);
@@ -134,8 +134,7 @@ pub(crate) fn render_settings_view(
                         if mode != lock.selection_mode {
                             lock.set_selection_mode(mode);
                             config.selection.set_mode(mode);
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            persist_ui_config(lock, config);
                         }
                     });
 
@@ -158,8 +157,7 @@ pub(crate) fn render_settings_view(
                         if theme_mode != lock.settings.theme {
                             lock.settings.theme = theme_mode;
                             config.ui.theme = theme_mode;
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            persist_ui_config(lock, config);
                         }
 
                         ui.add_space(4.0);
@@ -182,8 +180,7 @@ pub(crate) fn render_settings_view(
                             let clamped = font_size.clamp(12.0, 20.0);
                             lock.settings.font_size = clamped;
                             config.ui.font_size = clamped;
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            persist_ui_config(lock, config);
                         }
                     });
 
@@ -206,7 +203,7 @@ pub(crate) fn render_settings_view(
                             .checkbox(&mut config.ui.start_hidden, "启动时隐藏浮窗")
                             .changed()
                         {
-                            let _ = config.save();
+                            persist_ui_config(lock, config);
                         }
                         ui.add_space(8.0);
                         let mut autostart = lock.settings.autostart;
@@ -229,10 +226,12 @@ pub(crate) fn render_settings_view(
                             .changed()
                         {
                             lock.settings.fallback_to_microsoft = fallback_enabled;
-                            config.fallback_provider =
-                                fallback_enabled.then(|| "microsoft".to_string());
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            if fallback_enabled {
+                                config.fallback_provider = Some("microsoft".to_string());
+                            } else if config.fallback_provider.as_deref() == Some("microsoft") {
+                                config.fallback_provider = None;
+                            }
+                            persist_ui_config(lock, config);
                         }
                     });
                     ui.horizontal(|ui| {
@@ -244,8 +243,7 @@ pub(crate) fn render_settings_view(
                             )
                             .changed()
                         {
-                            let _ = config.save();
-                            sync_worker_config(lock, config);
+                            persist_ui_config(lock, config);
                         }
                     });
                     if let Some((ok, ref msg)) = lock.settings.autostart_feedback {
@@ -373,7 +371,9 @@ pub(crate) fn render_settings_view(
                             .fill(palette.ink)
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(6.0);
-                            if ui.add(save_btn).clicked() {
+                            let save_resp = ui.add(save_btn);
+                            record_control(ui, "settings_save", save_resp.rect);
+                            if save_resp.clicked() {
                                 let new_hotkey = lock.settings.hotkey.trim().to_lowercase();
                                 if let Err(error) =
                                     crate::selection::hotkey::validate_hotkey(&new_hotkey)
@@ -393,10 +393,8 @@ pub(crate) fn render_settings_view(
 
                                 config.ui.theme = lock.settings.theme;
                                 config.ui.font_size = lock.settings.font_size.clamp(12.0, 20.0);
-                                config.fallback_provider = lock
-                                    .settings
-                                    .fallback_to_microsoft
-                                    .then(|| "microsoft".to_string());
+                                config.selection.set_mode(lock.selection_mode);
+                                config.read_only_fallback = false;
 
                                 // 快捷键在全局监听线程确认注册成功后才落盘提交，失败时保留旧快捷键并允许重试
                                 config.selection.hotkey = lock.settings.committed_hotkey.clone();
@@ -416,18 +414,20 @@ pub(crate) fn render_settings_view(
                                     lock.update_hotkey(&new_hotkey);
                                 }
 
-                                match config.save() {
-                                    Ok(()) => {
-                                        if let Some(ref tx) = lock.tx_command {
-                                            let _ =
-                                                tx.send(GuiCommand::SaveConfig(config.clone()));
+                                if let Some(ref tx) = lock.tx_command {
+                                    let _ = tx.send(GuiCommand::SaveConfigWithFeedback(
+                                        config.clone(),
+                                    ));
+                                } else {
+                                    match config.save() {
+                                        Ok(()) => {
+                                            lock.settings.test_feedback =
+                                                Some((true, "配置保存成功".into()));
                                         }
-                                        lock.settings.test_feedback =
-                                            Some((true, "配置保存成功".into()));
-                                    }
-                                    Err(error) => {
-                                        lock.settings.test_feedback =
-                                            Some((false, format!("配置保存失败：{error}")));
+                                        Err(error) => {
+                                            lock.settings.test_feedback =
+                                                Some((false, format!("配置保存失败：{error}")));
+                                        }
                                     }
                                 }
                             }
@@ -474,5 +474,63 @@ mod tests {
             );
         }
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn saving_unrelated_settings_preserves_custom_fallback_and_tray_selection_mode() {
+        use crate::config::{AppConfig, SelectionMode, ThemeMode};
+        use crate::gui::state::{GuiCommand, SharedPopupState};
+        use crate::gui::views::test_support::{control_rect, interactive_app};
+
+        let config = AppConfig {
+            fallback_provider: Some("openai".into()),
+            ..AppConfig::default()
+        };
+        let mut state = SharedPopupState::new(&config);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+        // Simulate tray switching selection mode while GUI config still had Companion.
+        state.set_selection_mode(SelectionMode::Automatic);
+        state.active_view = ActiveView::Settings;
+        state.settings.theme = ThemeMode::Dark;
+
+        let (mut app, ctx) = interactive_app(config, state);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0));
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_for_test(ui),
+        )
+        .drop_without_applying_deltas();
+        let pos = control_rect(&ctx, "settings_save").center();
+        for pressed in [true, false] {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.render_for_test(ui),
+            )
+            .drop_without_applying_deltas();
+        }
+
+        let saved = match rx.try_recv().unwrap() {
+            GuiCommand::SaveConfigWithFeedback(cfg) => cfg,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(saved.fallback_provider.as_deref(), Some("openai"));
+        assert_eq!(saved.selection.get_mode(), SelectionMode::Automatic);
+        assert_eq!(saved.ui.theme, ThemeMode::Dark);
     }
 }

@@ -69,6 +69,7 @@ pub enum GuiCommand {
         voice: TtsVoice,
     },
     SaveConfig(AppConfig),
+    SaveConfigWithFeedback(AppConfig),
     CommitHotkey(String),
     SetSelectionMode(SelectionMode),
     OpenSettings,
@@ -666,7 +667,7 @@ impl SharedPopupState {
             latency_ms: 0.0,
             from_cache: true,
             phonetic: entry.phonetic.clone(),
-            detected_lang: None,
+            detected_lang: entry.detected_lang.clone(),
             preset: entry.preset,
         });
         self.current_hash_key = Some(entry.hash_key.clone());

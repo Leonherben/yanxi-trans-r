@@ -1696,6 +1696,7 @@ mod tests {
             access_count: 1,
             last_accessed_at: "2026-01-01".into(),
             phonetic: None,
+            detected_lang: Some("en".into()),
             preset: PromptPreset::Translate,
         });
         assert_eq!(state.lock().unwrap().request_seq, 3);

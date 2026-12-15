@@ -7,8 +7,39 @@ use std::sync::{Arc, Mutex};
 
 use crate::models::{PromptPreset, TranslationRequest, TranslationResult};
 
-const CACHE_SCHEMA_VERSION: i64 = 2;
+const CACHE_SCHEMA_VERSION: i64 = 3;
 const L1_CAPACITY: usize = 256;
+
+fn utc_now_sqlite_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+#[derive(Clone, Debug)]
+struct PendingTouch {
+    count: i64,
+    last_accessed_at: String,
+}
 
 #[derive(Clone)]
 struct L1Entry {
@@ -20,31 +51,46 @@ struct L1Entry {
 #[derive(Default)]
 struct L1Cache {
     entries: HashMap<String, L1Entry>,
-    /// Deferred access-count increments flushed to SQLite when history is queried.
-    pending_touches: HashMap<String, i64>,
+    /// Deferred access-count increments and actual access timestamps flushed to SQLite.
+    pending_touches: HashMap<String, PendingTouch>,
     tick: u64,
 }
 
 impl L1Cache {
-    fn get(&mut self, hash_key: &str) -> Option<(TranslationResult, bool)> {
+    fn get(&mut self, hash_key: &str, expected_preset: PromptPreset) -> Option<(TranslationResult, bool)> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let entry = self.entries.get_mut(hash_key)?;
+        if entry.result.preset != expected_preset {
+            return None;
+        }
         entry.last_tick = tick;
-        *self
+        let now_ts = utc_now_sqlite_timestamp();
+        let touch = self
             .pending_touches
             .entry(hash_key.to_string())
-            .or_insert(0) += 1;
+            .or_insert_with(|| PendingTouch {
+                count: 0,
+                last_accessed_at: now_ts.clone(),
+            });
+        touch.count += 1;
+        touch.last_accessed_at = now_ts;
         let mut res = entry.result.clone();
         res.from_cache = true;
         res.latency_ms = 0.0;
         Some((res, entry.is_favorite))
     }
 
-    fn insert(&mut self, hash_key: String, mut result: TranslationResult, is_favorite: bool) {
+    fn insert(
+        &mut self,
+        hash_key: String,
+        mut result: TranslationResult,
+        is_favorite: bool,
+    ) -> Option<(String, PendingTouch)> {
         self.tick = self.tick.wrapping_add(1);
         result.from_cache = true;
         result.latency_ms = 0.0;
+        let mut evicted_touch = None;
         if !self.entries.contains_key(&hash_key) && self.entries.len() >= L1_CAPACITY {
             if let Some(oldest_key) = self
                 .entries
@@ -53,6 +99,9 @@ impl L1Cache {
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&oldest_key);
+                if let Some(touch) = self.pending_touches.remove(&oldest_key) {
+                    evicted_touch = Some((oldest_key, touch));
+                }
             }
         }
         self.entries.insert(
@@ -63,6 +112,7 @@ impl L1Cache {
                 last_tick: self.tick,
             },
         );
+        evicted_touch
     }
 
     fn update_phonetic(&mut self, hash_key: &str, phonetic: &str) {
@@ -102,7 +152,7 @@ impl L1Cache {
         self.pending_touches.clear();
     }
 
-    fn drain_pending_touches(&mut self) -> Vec<(String, i64)> {
+    fn drain_pending_touches(&mut self) -> Vec<(String, PendingTouch)> {
         self.pending_touches.drain().collect()
     }
 }
@@ -117,6 +167,7 @@ pub struct HistoryEntry {
     pub provider: String,
     pub preset: PromptPreset,
     pub phonetic: Option<String>,
+    pub detected_lang: Option<String>,
     pub latency_ms: f64,
     pub is_favorite: bool,
     pub last_accessed_at: String,
@@ -127,6 +178,14 @@ pub struct HistoryEntry {
 pub struct SQLiteCache {
     conn: Arc<Mutex<Connection>>,
     l1: Arc<Mutex<L1Cache>>,
+}
+
+impl Drop for SQLiteCache {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.conn.lock() {
+            self.flush_pending_touches_locked(&conn);
+        }
+    }
 }
 
 impl SQLiteCache {
@@ -234,9 +293,58 @@ impl SQLiteCache {
             CREATE INDEX IF NOT EXISTS idx_history_recent ON translation_cache(last_accessed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_history_fav ON translation_cache(is_favorite, last_accessed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_lookup_preset ON translation_cache(original_text, target_lang, provider, preset);
-            PRAGMA user_version = 2;
             ",
         )?;
+
+        if user_version < 3 {
+            let mut rows_to_rehash = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, hash_key, original_text, source_lang, target_lang, provider, preset
+                     FROM translation_cache
+                     WHERE preset != 'translate'",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let old_hash: String = row.get(1)?;
+                    let orig: String = row.get(2)?;
+                    let src: String = row.get(3)?;
+                    let tgt: String = row.get(4)?;
+                    let prov: String = row.get(5)?;
+                    let preset_raw: String = row.get(6)?;
+                    let new_hash = Self::compute_hash_with_preset(
+                        &orig,
+                        &src,
+                        &tgt,
+                        &prov,
+                        PromptPreset::from_key(&preset_raw),
+                    );
+                    if new_hash != old_hash {
+                        rows_to_rehash.push((rowid, new_hash));
+                    }
+                }
+            }
+            for (rowid, new_hash) in rows_to_rehash {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM translation_cache WHERE hash_key = ?1 AND rowid != ?2",
+                        params![new_hash, rowid],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if exists {
+                    tx.execute("DELETE FROM translation_cache WHERE rowid = ?1", params![rowid])?;
+                } else {
+                    tx.execute(
+                        "UPDATE translation_cache SET hash_key = ?1 WHERE rowid = ?2",
+                        params![new_hash, rowid],
+                    )?;
+                }
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 3;")?;
         tx.commit()?;
         Ok(())
     }
@@ -267,8 +375,10 @@ impl SQLiteCache {
             return Self::compute_hash(text, source_lang, target_lang, provider);
         }
         let normalized = text.trim();
+        // Leading NUL byte guarantees non-Translate keys can never collide with any
+        // `PromptPreset::Translate` key (which always begins with `{source_lang}|...`).
         let raw = format!(
-            "{source_lang}|{target_lang}|{provider}|{}|{normalized}",
+            "\0preset\0{}\0{source_lang}\0{target_lang}\0{provider}\0{normalized}",
             preset.as_key()
         );
         let mut hasher = Sha256::new();
@@ -297,7 +407,7 @@ impl SQLiteCache {
 
         // 0. L1 内存 LRU 快速命中（微秒级，不触发 SQLite 锁与磁盘写）
         if let Ok(mut l1) = self.l1.lock() {
-            if let Some((res, is_fav)) = l1.get(&hash_key) {
+            if let Some((res, is_fav)) = l1.get(&hash_key, req.preset) {
                 return Some((res, hash_key, is_fav));
             }
         }
@@ -341,8 +451,13 @@ impl SQLiteCache {
                 "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                 params![hash_key],
             );
-            if let Ok(mut l1) = self.l1.lock() {
-                l1.insert(hash_key.clone(), res.clone(), is_fav);
+            let evicted = self
+                .l1
+                .lock()
+                .ok()
+                .and_then(|mut l1| l1.insert(hash_key.clone(), res.clone(), is_fav));
+            if let Some((evicted_hk, touch)) = evicted {
+                Self::apply_pending_touch(&conn, &evicted_hk, &touch);
             }
             return Some((res, hash_key, is_fav));
         }
@@ -389,8 +504,13 @@ impl SQLiteCache {
                     "UPDATE translation_cache SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
                     params![hk],
                 );
-                if let Ok(mut l1) = self.l1.lock() {
-                    l1.insert(hk.clone(), res.clone(), is_fav);
+                let evicted = self
+                    .l1
+                    .lock()
+                    .ok()
+                    .and_then(|mut l1| l1.insert(hk.clone(), res.clone(), is_fav));
+                if let Some((evicted_hk, touch)) = evicted {
+                    Self::apply_pending_touch(&conn, &evicted_hk, &touch);
                 }
                 return Some((res, hk, is_fav));
             }
@@ -458,7 +578,7 @@ impl SQLiteCache {
                 },
             )
             .ok();
-        if let Ok(mut l1) = self.l1.lock() {
+        let evicted = if let Ok(mut l1) = self.l1.lock() {
             let mut cached = res.clone();
             let is_fav = if let Some((fav, ph, det)) = merged {
                 if cached.phonetic.is_none() {
@@ -471,10 +591,28 @@ impl SQLiteCache {
             } else {
                 false
             };
-            l1.insert(hash_key.clone(), cached, is_fav);
+            l1.insert(hash_key.clone(), cached, is_fav)
+        } else {
+            None
+        };
+        if let Some((evicted_hk, touch)) = evicted {
+            Self::apply_pending_touch(&conn, &evicted_hk, &touch);
         }
 
         Some(hash_key)
+    }
+
+    fn apply_pending_touch(conn: &Connection, hash_key: &str, touch: &PendingTouch) {
+        let _ = conn.execute(
+            "UPDATE translation_cache
+             SET access_count = access_count + ?2,
+                 last_accessed_at = CASE
+                     WHEN last_accessed_at IS NULL OR last_accessed_at < ?3 THEN ?3
+                     ELSE last_accessed_at
+                 END
+             WHERE hash_key = ?1",
+            params![hash_key, touch.count, touch.last_accessed_at],
+        );
     }
 
     fn flush_pending_touches_locked(&self, conn: &Connection) {
@@ -482,11 +620,8 @@ impl SQLiteCache {
             Ok(mut l1) => l1.drain_pending_touches(),
             Err(_) => return,
         };
-        for (hash_key, delta) in pending {
-            let _ = conn.execute(
-                "UPDATE translation_cache SET access_count = access_count + ?2, last_accessed_at = CURRENT_TIMESTAMP WHERE hash_key = ?1",
-                params![hash_key, delta],
-            );
+        for (hash_key, touch) in pending {
+            Self::apply_pending_touch(conn, &hash_key, &touch);
         }
     }
 
@@ -533,18 +668,19 @@ impl SQLiteCache {
                 access_count: row.get(9)?,
                 preset: PromptPreset::from_key(&preset_raw),
                 phonetic: row.get(11)?,
+                detected_lang: row.get(12)?,
             })
         };
 
         if trimmed.is_empty() {
             let sql = if only_favorites {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic, detected_lang
                  FROM translation_cache
                  WHERE is_favorite = 1
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?1"
             } else {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic, detected_lang
                  FROM translation_cache
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?1"
@@ -559,13 +695,13 @@ impl SQLiteCache {
         } else {
             let pattern = format!("%{}%", escape_like(trimmed));
             let sql = if only_favorites {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic, detected_lang
                  FROM translation_cache
                  WHERE is_favorite = 1 AND (original_text LIKE ?1 ESCAPE '\\' OR translated_text LIKE ?1 ESCAPE '\\')
                  ORDER BY last_accessed_at DESC, rowid DESC
                  LIMIT ?2"
             } else {
-                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic
+                "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic, detected_lang
                  FROM translation_cache
                  WHERE (original_text LIKE ?1 ESCAPE '\\' OR translated_text LIKE ?1 ESCAPE '\\')
                  ORDER BY last_accessed_at DESC, rowid DESC
@@ -966,5 +1102,143 @@ mod tests {
         // Delete removes from both L1 and L2.
         cache.delete_entry(&hk).unwrap();
         assert!(cache.get_entry(&req, "microsoft").is_none());
+    }
+
+    #[test]
+    fn explain_pipe_text_does_not_collide_with_explain_preset_and_migrates_v2_to_v3() {
+        let translate_hk = SQLiteCache::compute_hash_with_preset(
+            "explain|Hello world",
+            "en",
+            "zh-CN",
+            "deepseek",
+            PromptPreset::Translate,
+        );
+        let explain_hk = SQLiteCache::compute_hash_with_preset(
+            "Hello world",
+            "en",
+            "zh-CN",
+            "deepseek",
+            PromptPreset::Explain,
+        );
+        assert_ne!(translate_hk, explain_hk);
+        // Translate key stays backward-compatible with compute_hash
+        assert_eq!(
+            translate_hk,
+            SQLiteCache::compute_hash("explain|Hello world", "en", "zh-CN", "deepseek")
+        );
+
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let tr_res = TranslationResult {
+            original_text: "explain|Hello world".into(),
+            translated_text: "翻译结果".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            provider: "deepseek".into(),
+            latency_ms: 5.0,
+            from_cache: false,
+            phonetic: None,
+            detected_lang: Some("en".into()),
+            preset: PromptPreset::Translate,
+        };
+        let ex_res = TranslationResult {
+            original_text: "Hello world".into(),
+            translated_text: "解释结果".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+            provider: "deepseek".into(),
+            latency_ms: 6.0,
+            from_cache: false,
+            phonetic: None,
+            detected_lang: Some("en".into()),
+            preset: PromptPreset::Explain,
+        };
+        cache.put(&tr_res).unwrap();
+        cache.put(&ex_res).unwrap();
+
+        let (hit_tr, _, _) = cache
+            .get_entry(
+                &TranslationRequest::with_langs("explain|Hello world", "en", "zh-CN"),
+                "deepseek",
+            )
+            .unwrap();
+        let (hit_ex, _, _) = cache
+            .get_entry(
+                &TranslationRequest::with_langs("Hello world", "en", "zh-CN")
+                    .with_preset(PromptPreset::Explain),
+                "deepseek",
+            )
+            .unwrap();
+        assert_eq!(hit_tr.translated_text, "翻译结果");
+        assert_eq!(hit_ex.translated_text, "解释结果");
+
+        // Test v2 -> v3 migration re-hashes non-Translate rows idempotently.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE translation_cache (
+                hash_key TEXT PRIMARY KEY,
+                original_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                source_lang TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_accessed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                access_count INTEGER DEFAULT 1,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                preset TEXT NOT NULL DEFAULT 'translate',
+                phonetic TEXT,
+                detected_lang TEXT
+            );
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        let legacy_explain_hash =
+            "legacy_explain_hash_v2";
+        conn.execute(
+            "INSERT INTO translation_cache (hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, preset, detected_lang)
+             VALUES (?1, 'Hello world', '解释', 'en', 'zh-CN', 'deepseek', 1.0, 'explain', 'en')",
+            params![legacy_explain_hash],
+        )
+        .unwrap();
+
+        let migrated = SQLiteCache::from_connection(conn).unwrap();
+        let (migrated_hit, migrated_hk, _) = migrated
+            .get_entry(
+                &TranslationRequest::with_langs("Hello world", "en", "zh-CN")
+                    .with_preset(PromptPreset::Explain),
+                "deepseek",
+            )
+            .unwrap();
+        assert_eq!(migrated_hk, explain_hk);
+        assert_eq!(migrated_hit.translated_text, "解释");
+
+        let history = migrated.list_history(false, "", 10);
+        assert_eq!(history[0].detected_lang.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn l1_cache_flushes_pending_touches_on_drop_without_losing_counts() {
+        let dir = std::env::temp_dir().join(format!("yanxi_cache_drop_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("cache.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        {
+            let cache = SQLiteCache::from_connection(Connection::open(&db_path).unwrap()).unwrap();
+            let req = TranslationRequest::with_langs("drop-test", "en", "zh-CN");
+            cache.put(&sample_result("drop-test", "丢弃测试")).unwrap();
+            let _ = cache.get_entry(&req, "microsoft").unwrap();
+            let _ = cache.get_entry(&req, "microsoft").unwrap();
+            // Drop without calling list_history()
+        }
+
+        let reopened = SQLiteCache::from_connection(Connection::open(&db_path).unwrap()).unwrap();
+        let history = reopened.list_history(false, "", 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].access_count, 3);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
