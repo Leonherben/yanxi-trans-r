@@ -38,6 +38,7 @@ pub enum TranslationStatus {
         original_text: String,
         partial_text: String,
         provider: String,
+        attempt_id: u64,
     },
     Success(TranslationResult),
     Error {
@@ -54,6 +55,10 @@ pub enum GuiCommand {
         target_lang: String,
         provider: String,
         preset: PromptPreset,
+        request_id: u64,
+    },
+    CancelTranslation {
+        request_id: u64,
     },
     TestProvider {
         provider_name: String,
@@ -289,6 +294,35 @@ impl SharedPopupState {
         }
     }
 
+    pub fn advance_request_seq(&mut self) -> u64 {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.request_seq
+    }
+
+    pub fn cancel_in_flight_translation(&mut self) -> u64 {
+        let was_in_flight = matches!(
+            self.status,
+            TranslationStatus::Loading { .. } | TranslationStatus::Streaming { .. }
+        );
+        let seq = self.advance_request_seq();
+        if was_in_flight {
+            if let Some(ref tx) = self.tx_command {
+                let _ = tx.send(GuiCommand::CancelTranslation { request_id: seq });
+            }
+        }
+        seq
+    }
+
+    pub fn clear_translation(&mut self) {
+        self.cancel_in_flight_translation();
+        self.edit_text.clear();
+        self.current_hash_key = None;
+        self.current_is_favorite = false;
+        self.fallback_notice = None;
+        self.status = TranslationStatus::Idle;
+        self.request_repaint();
+    }
+
     pub fn trigger_translate(&mut self, text: &str) {
         let provider = self.active_provider.clone();
         self.trigger_translate_with_provider(text, &provider);
@@ -299,6 +333,9 @@ impl SharedPopupState {
         let trimmed = match crate::selection::validate_selection_text(text) {
             Ok(text) => text,
             Err(message) => {
+                self.cancel_in_flight_translation();
+                self.current_hash_key = None;
+                self.current_is_favorite = false;
                 self.status = TranslationStatus::Error {
                     original_text: text.to_string(),
                     message,
@@ -308,6 +345,7 @@ impl SharedPopupState {
             }
         };
 
+        let request_id = self.advance_request_seq();
         self.current_hash_key = None;
         self.current_is_favorite = false;
         self.status = TranslationStatus::Loading {
@@ -322,6 +360,7 @@ impl SharedPopupState {
                 target_lang: self.target_lang.clone(),
                 provider: provider.to_string(),
                 preset: self.active_preset,
+                request_id,
             });
         }
     }
@@ -613,6 +652,7 @@ impl SharedPopupState {
     }
 
     pub fn restore_history_entry(&mut self, entry: &HistoryEntry) {
+        self.cancel_in_flight_translation();
         self.edit_text = entry.original_text.clone();
         self.source_lang = entry.source_lang.clone();
         self.target_lang = entry.target_lang.clone();

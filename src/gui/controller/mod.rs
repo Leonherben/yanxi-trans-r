@@ -55,6 +55,7 @@ pub(crate) fn apply_hotkey_selection_at(
                 state.trigger_translate(&clean);
             }
             Err(message) => {
+                state.cancel_in_flight_translation();
                 state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
                 state.active_view = ActiveView::Translator;
                 state.current_hash_key = None;
@@ -82,6 +83,7 @@ pub(crate) fn apply_hotkey_selection_at(
             let message = other
                 .user_notice()
                 .unwrap_or_else(|| "无法读取当前选区，请手动复制后翻译".into());
+            state.cancel_in_flight_translation();
             state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
             state.active_view = ActiveView::Translator;
             state.current_hash_key = None;
@@ -104,8 +106,7 @@ pub(crate) async fn handle_worker_events(
     cache: SQLiteCache,
     tray_handle: Option<platform::TrayHandle>,
 ) {
-    let mut next_request_id: u64 = 0;
-    let mut active_translation_abort: Option<tokio::task::AbortHandle> = None;
+    let mut active_translation: Option<(u64, tokio::task::AbortHandle)> = None;
     let router = TranslationRouter::with_system_dictionary();
 
     loop {
@@ -204,8 +205,10 @@ pub(crate) async fn handle_worker_events(
                                 lock.status = TranslationStatus::Loading {
                                     original_text: text.clone(),
                                 };
+                                let req_id = lock.advance_request_seq();
                                 let preset = lock.active_preset;
                                 Some((
+                                    req_id,
                                     lock.active_provider.clone(),
                                     preset,
                                     lock.source_lang.clone(),
@@ -214,8 +217,14 @@ pub(crate) async fn handle_worker_events(
                                 ))
                             }
                         };
-                        let Some((provider_name, preset, source_lang, target_lang, ctx_to_wake)) =
-                            maybe_dispatch
+                        let Some((
+                            req_id,
+                            provider_name,
+                            preset,
+                            source_lang,
+                            target_lang,
+                            ctx_to_wake,
+                        )) = maybe_dispatch
                         else {
                             continue;
                         };
@@ -230,25 +239,26 @@ pub(crate) async fn handle_worker_events(
                             ctx.request_repaint();
                         }
 
-                        next_request_id += 1;
-                        let req_id = next_request_id;
-                        if let Some(handle) = active_translation_abort.take() {
+                        if let Some((_, handle)) = active_translation.take() {
                             handle.abort();
                         }
-                        active_translation_abort = Some(spawn_translation_task(
-                            TranslationJob {
-                                text,
-                                source_lang,
-                                target_lang,
-                                provider_name,
-                                preset,
-                                request_id: req_id,
-                            },
-                            &config,
-                            &cache,
-                            &state,
-                            &router,
-                        ));
+                        if state.lock().map(|l| l.request_seq == req_id).unwrap_or(false) {
+                            let handle = spawn_translation_task(
+                                TranslationJob {
+                                    text,
+                                    source_lang,
+                                    target_lang,
+                                    provider_name,
+                                    preset,
+                                    request_id: req_id,
+                                },
+                                &config,
+                                &cache,
+                                &state,
+                                &router,
+                            );
+                            active_translation = Some((req_id, handle));
+                        }
                     }
                     SelectionEvent::Cleared { .. } => {
                         // 选区取消时不粗暴关闭悬浮窗，保留窗口供用户查阅译文、发音及复制。
@@ -306,7 +316,15 @@ pub(crate) async fn handle_worker_events(
                         target_lang,
                         provider,
                         preset,
+                        request_id,
                     } => {
+                        if !state
+                            .lock()
+                            .map(|l| l.request_seq == request_id)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         println!(
                             "[Yanxi] 交互翻译请求: \"{}\" -> [{} / {} ({})]",
                             text,
@@ -314,25 +332,33 @@ pub(crate) async fn handle_worker_events(
                             preset.as_key(),
                             target_lang
                         );
-                        next_request_id += 1;
-                        let req_id = next_request_id;
-                        if let Some(handle) = active_translation_abort.take() {
+                        if let Some((_, handle)) = active_translation.take() {
                             handle.abort();
                         }
-                        active_translation_abort = Some(spawn_translation_task(
+                        let handle = spawn_translation_task(
                             TranslationJob {
                                 text,
                                 source_lang,
                                 target_lang,
                                 provider_name: provider,
                                 preset,
-                                request_id: req_id,
+                                request_id,
                             },
                             &config,
                             &cache,
                             &state,
                             &router,
-                        ));
+                        );
+                        active_translation = Some((request_id, handle));
+                    }
+                    GuiCommand::CancelTranslation { request_id } => {
+                        if let Some((active_id, handle)) = active_translation.take() {
+                            if active_id <= request_id {
+                                handle.abort();
+                            } else {
+                                active_translation = Some((active_id, handle));
+                            }
+                        }
                     }
                     GuiCommand::TestProvider { provider_name, provider_config } => {
                         println!("[Yanxi] 连通性测试: [{}]", provider_name);

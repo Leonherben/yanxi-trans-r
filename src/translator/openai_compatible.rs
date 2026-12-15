@@ -21,7 +21,25 @@ pub struct OpenAICompatibleTranslator {
 enum SseEvent {
     Ignore,
     Done,
-    Delta(String),
+    Delta {
+        content: Option<String>,
+        finish_reason: Option<String>,
+    },
+    Error(String),
+}
+
+fn extract_error_message(val: &Value) -> Option<String> {
+    let err = val.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    if let Some(msg) = err.get("message").and_then(|m| m.as_str()) {
+        Some(msg.to_string())
+    } else if let Some(msg) = err.as_str() {
+        Some(msg.to_string())
+    } else {
+        Some(truncate_error_body(&err.to_string()))
+    }
 }
 
 fn parse_sse_data_line(line: &str) -> SseEvent {
@@ -40,23 +58,36 @@ fn parse_sse_data_line(line: &str) -> SseEvent {
     }
     match serde_json::from_str::<Value>(payload) {
         Ok(val) => {
-            if let Some(piece) = val
+            if let Some(msg) = extract_error_message(&val) {
+                return SseEvent::Error(msg);
+            }
+            let first = val
                 .get("choices")
                 .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|first| first.get("delta"))
+                .and_then(|arr| arr.first());
+            let content = first
+                .and_then(|f| f.get("delta"))
                 .and_then(|d| d.get("content"))
                 .and_then(|c| c.as_str())
                 .filter(|s| !s.is_empty())
-            {
-                SseEvent::Delta(piece.to_owned())
+                .map(str::to_owned);
+            let finish_reason = first
+                .and_then(|f| f.get("finish_reason"))
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if content.is_some() || finish_reason.is_some() {
+                SseEvent::Delta {
+                    content,
+                    finish_reason,
+                }
             } else {
                 SseEvent::Ignore
             }
         }
         Err(e) => {
-            eprintln!("[Yanxi SSE] 忽略畸形事件行: {e}");
-            SseEvent::Ignore
+            eprintln!("[Yanxi SSE] 畸形事件行: {e}");
+            SseEvent::Error(format!("流式响应事件 JSON 解析失败: {e}"))
         }
     }
 }
@@ -199,6 +230,26 @@ impl OpenAICompatibleTranslator {
         body: &Value,
         start: Instant,
     ) -> TranslationResult {
+        if let Some(msg) = extract_error_message(body) {
+            return TranslationResult::error(
+                &req.text,
+                format!("API 返回错误: {msg}"),
+                &self.config.name,
+            );
+        }
+        let finish_reason = body
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.get("finish_reason"))
+            .and_then(|r| r.as_str());
+        if finish_reason == Some("length") {
+            return TranslationResult::error(
+                &req.text,
+                "输出因达到最大长度限制被截断 (finish_reason=length)，未缓存",
+                &self.config.name,
+            );
+        }
         if let Some(content) = extract_message_content(body) {
             self.build_success_result(req, content, start)
         } else {
@@ -298,9 +349,11 @@ impl OpenAICompatibleTranslator {
 
         let mut decoder = SseLineDecoder::default();
         let mut accumulated = String::new();
-        let mut done = false;
+        let mut saw_done = false;
+        let mut finish_reason: Option<String> = None;
+        let mut stream_error: Option<String> = None;
 
-        while !done {
+        while !saw_done && stream_error.is_none() {
             let chunk = match response.chunk().await {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
@@ -310,34 +363,104 @@ impl OpenAICompatibleTranslator {
                 match parse_sse_data_line(&line) {
                     SseEvent::Ignore => {}
                     SseEvent::Done => {
-                        done = true;
+                        saw_done = true;
                         break;
                     }
-                    SseEvent::Delta(piece) => {
-                        accumulated.push_str(&piece);
-                        on_delta(&piece);
+                    SseEvent::Delta {
+                        content,
+                        finish_reason: fr,
+                    } => {
+                        if let Some(piece) = content {
+                            accumulated.push_str(&piece);
+                            on_delta(&piece);
+                        }
+                        if let Some(reason) = fr {
+                            finish_reason = Some(reason);
+                        }
+                    }
+                    SseEvent::Error(msg) => {
+                        stream_error = Some(msg);
+                        break;
                     }
                 }
             }
         }
 
-        if !done {
+        if !saw_done && stream_error.is_none() {
             if let Some(tail) = decoder.finish() {
-                if let SseEvent::Delta(piece) = parse_sse_data_line(&tail) {
-                    accumulated.push_str(&piece);
-                    on_delta(&piece);
+                match parse_sse_data_line(&tail) {
+                    SseEvent::Ignore => {}
+                    SseEvent::Done => {
+                        saw_done = true;
+                    }
+                    SseEvent::Delta {
+                        content,
+                        finish_reason: fr,
+                    } => {
+                        if let Some(piece) = content {
+                            accumulated.push_str(&piece);
+                            on_delta(&piece);
+                        }
+                        if let Some(reason) = fr {
+                            finish_reason = Some(reason);
+                        }
+                    }
+                    SseEvent::Error(msg) => {
+                        stream_error = Some(msg);
+                    }
                 }
             }
         }
 
+        Ok(self.finalize_stream(
+            req,
+            &accumulated,
+            saw_done,
+            finish_reason.as_deref(),
+            stream_error.as_deref(),
+            start,
+        ))
+    }
+
+    fn finalize_stream(
+        &self,
+        req: &TranslationRequest,
+        accumulated: &str,
+        saw_done: bool,
+        finish_reason: Option<&str>,
+        stream_error: Option<&str>,
+        start: Instant,
+    ) -> TranslationResult {
+        if let Some(err) = stream_error {
+            return TranslationResult::error(
+                &req.text,
+                format!("流式响应错误: {err}"),
+                &self.config.name,
+            );
+        }
+        if finish_reason == Some("length") {
+            return TranslationResult::error(
+                &req.text,
+                "流式输出因达到最大长度限制被截断 (finish_reason=length)，未缓存",
+                &self.config.name,
+            );
+        }
+        let completed = saw_done || finish_reason.is_some_and(|r| !r.is_empty());
+        if !completed {
+            return TranslationResult::error(
+                &req.text,
+                "流式响应意外中断（未收到完成信号），结果不完整",
+                &self.config.name,
+            );
+        }
         if accumulated.trim().is_empty() {
-            Ok(TranslationResult::error(
+            TranslationResult::error(
                 &req.text,
                 "流式响应为空，未收到有效译文",
                 &self.config.name,
-            ))
+            )
         } else {
-            Ok(self.build_success_result(req, &accumulated, start))
+            self.build_success_result(req, accumulated, start)
         }
     }
 
@@ -447,7 +570,11 @@ mod tests {
                         done = true;
                         break;
                     }
-                    SseEvent::Delta(piece) => out.push_str(&piece),
+                    SseEvent::Delta {
+                        content: Some(piece),
+                        ..
+                    } => out.push_str(&piece),
+                    SseEvent::Delta { content: None, .. } | SseEvent::Error(_) => {}
                 }
             }
             if done {
@@ -465,7 +592,61 @@ mod tests {
         let lines = decoder.push_chunk(br#"data: {"choices":[{"delta":{"content":"tail"}}]}"#);
         assert!(lines.is_empty());
         let tail = decoder.finish().expect("trailing line");
-        assert_eq!(parse_sse_data_line(&tail), SseEvent::Delta("tail".into()));
+        assert_eq!(
+            parse_sse_data_line(&tail),
+            SseEvent::Delta {
+                content: Some("tail".into()),
+                finish_reason: None,
+            }
+        );
+    }
+
+    #[test]
+    fn sse_rejects_early_eof_truncation_error_event_and_malformed_json() {
+        let translator = OpenAICompatibleTranslator::new(ProviderConfig::default());
+        let req = TranslationRequest::with_langs("Hello", "en", "zh-CN");
+
+        // Early EOF without [DONE] or finish_reason
+        let eof_res = translator.finalize_stream(&req, "半截译文", false, None, None, Instant::now());
+        assert!(!eof_res.is_success());
+
+        // Truncated via finish_reason == "length" even if [DONE] arrived
+        let len_res = translator.finalize_stream(
+            &req,
+            "半截译文",
+            true,
+            Some("length"),
+            None,
+            Instant::now(),
+        );
+        assert!(!len_res.is_success());
+
+        // Terminal finish_reason == "stop" without [DONE] is accepted
+        let stop_res =
+            translator.finalize_stream(&req, "完整译文", false, Some("stop"), None, Instant::now());
+        assert!(stop_res.is_success());
+        assert_eq!(stop_res.translated_text, "完整译文");
+
+        // Malformed JSON and error event
+        assert!(matches!(
+            parse_sse_data_line("data: {broken json"),
+            SseEvent::Error(_)
+        ));
+        assert!(matches!(
+            parse_sse_data_line(r#"data: {"error":{"message":"rate limit"}}"#),
+            SseEvent::Error(ref msg) if msg == "rate limit"
+        ));
+
+        // Non-stream finish_reason == "length"
+        let non_stream_trunc = serde_json::json!({
+            "choices": [{
+                "message": { "content": "截断" },
+                "finish_reason": "length"
+            }]
+        });
+        assert!(!translator
+            .parse_non_stream_body(&req, &non_stream_trunc, Instant::now())
+            .is_success());
     }
 
     #[test]

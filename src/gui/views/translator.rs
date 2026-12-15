@@ -113,9 +113,7 @@ pub(crate) fn render_translator_view(
                     }
                     if !lock.only_translation {
                         if text_button(ui, "清空", false, palette).clicked() {
-                            lock.edit_text.clear();
-                            lock.fallback_notice = None;
-                            lock.status = TranslationStatus::Idle;
+                            lock.clear_translation();
                         }
                         render_tts_buttons(
                             ui,

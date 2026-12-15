@@ -5,6 +5,26 @@ use serde_json::Value;
 
 const PHONETIC_TIMEOUT_SECS: u64 = 3;
 
+/// Returns true only when the source language is English or `auto` without contrary
+/// detected-language evidence (so explicit non-English words like `de` -> `zh-CN` "Gift"
+/// are never hijacked by the English dictionary or IPA lookup).
+pub fn is_english_source_eligible(source_lang: &str, detected_lang: Option<&str>) -> bool {
+    let src = source_lang.trim().to_ascii_lowercase();
+    if src == "en" || src.starts_with("en-") || src.starts_with("en_") {
+        return true;
+    }
+    if src == "auto" || src.is_empty() {
+        if let Some(det) = detected_lang {
+            let d = det.trim().to_ascii_lowercase();
+            if !d.is_empty() && d != "auto" && !(d == "en" || d.starts_with("en-") || d.starts_with("en_")) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Normalize a single English word lookup candidate; returns `None` for phrases, CJK, or noise.
 pub fn normalize_english_word(text: &str) -> Option<String> {
     let trimmed = text.trim();
@@ -205,5 +225,16 @@ mod tests {
             }
         });
         assert_eq!(parse_youdao_phonetic(&single).as_deref(), Some("/test/"));
+    }
+
+    #[test]
+    fn english_source_eligibility_rejects_explicit_or_detected_non_english() {
+        assert!(is_english_source_eligible("en", None));
+        assert!(is_english_source_eligible("en-US", None));
+        assert!(is_english_source_eligible("auto", None));
+        assert!(is_english_source_eligible("auto", Some("en")));
+        assert!(!is_english_source_eligible("de", None));
+        assert!(!is_english_source_eligible("fr", Some("en")));
+        assert!(!is_english_source_eligible("auto", Some("de")));
     }
 }

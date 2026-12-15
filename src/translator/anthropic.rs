@@ -25,6 +25,22 @@ enum AnthropicSseEvent {
     Ignore,
     Done,
     Delta(String),
+    StopReason(String),
+    Error(String),
+}
+
+fn extract_anthropic_error(val: &Value) -> Option<String> {
+    let err = val.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    if let Some(msg) = err.get("message").and_then(|m| m.as_str()) {
+        Some(msg.to_string())
+    } else if let Some(msg) = err.as_str() {
+        Some(msg.to_string())
+    } else {
+        Some(truncate_error_body(&err.to_string()))
+    }
 }
 
 fn parse_anthropic_sse_line(line: &str) -> AnthropicSseEvent {
@@ -41,6 +57,21 @@ fn parse_anthropic_sse_line(line: &str) -> AnthropicSseEvent {
     match serde_json::from_str::<Value>(payload) {
         Ok(val) => match val.get("type").and_then(|t| t.as_str()) {
             Some("message_stop") => AnthropicSseEvent::Done,
+            Some("error") => AnthropicSseEvent::Error(
+                extract_anthropic_error(&val).unwrap_or_else(|| "Anthropic 流式错误事件".into()),
+            ),
+            Some("message_delta") => {
+                if let Some(reason) = val
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(|r| r.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    AnthropicSseEvent::StopReason(reason.to_owned())
+                } else {
+                    AnthropicSseEvent::Ignore
+                }
+            }
             Some("content_block_delta") => {
                 if let Some(piece) = val
                     .get("delta")
@@ -53,11 +84,17 @@ fn parse_anthropic_sse_line(line: &str) -> AnthropicSseEvent {
                     AnthropicSseEvent::Ignore
                 }
             }
-            _ => AnthropicSseEvent::Ignore,
+            _ => {
+                if let Some(msg) = extract_anthropic_error(&val) {
+                    AnthropicSseEvent::Error(msg)
+                } else {
+                    AnthropicSseEvent::Ignore
+                }
+            }
         },
         Err(e) => {
-            eprintln!("[Yanxi Anthropic SSE] 忽略畸形事件行: {e}");
-            AnthropicSseEvent::Ignore
+            eprintln!("[Yanxi Anthropic SSE] 畸形事件行: {e}");
+            AnthropicSseEvent::Error(format!("Anthropic 流式事件 JSON 解析失败: {e}"))
         }
     }
 }
@@ -171,6 +208,18 @@ impl AnthropicTranslator {
         body: &Value,
         start: Instant,
     ) -> TranslationResult {
+        if body.get("type").and_then(|t| t.as_str()) == Some("error") || body.get("error").is_some()
+        {
+            let msg = extract_anthropic_error(body).unwrap_or_else(|| "Anthropic 返回错误".into());
+            return TranslationResult::error(&req.text, msg, &self.config.name);
+        }
+        if body.get("stop_reason").and_then(|r| r.as_str()) == Some("max_tokens") {
+            return TranslationResult::error(
+                &req.text,
+                "Anthropic 输出因达到 max_tokens 上限被截断，未缓存",
+                &self.config.name,
+            );
+        }
         if let Some(content) = extract_anthropic_text(body) {
             self.build_success_result(req, &content, start)
         } else {
@@ -264,9 +313,11 @@ impl AnthropicTranslator {
 
         let mut decoder = SseLineDecoder::default();
         let mut accumulated = String::new();
-        let mut done = false;
+        let mut saw_message_stop = false;
+        let mut stop_reason: Option<String> = None;
+        let mut stream_error: Option<String> = None;
 
-        while !done {
+        while !saw_message_stop && stream_error.is_none() {
             let chunk = match response.chunk().await {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
@@ -276,34 +327,93 @@ impl AnthropicTranslator {
                 match parse_anthropic_sse_line(&line) {
                     AnthropicSseEvent::Ignore => {}
                     AnthropicSseEvent::Done => {
-                        done = true;
+                        saw_message_stop = true;
                         break;
                     }
                     AnthropicSseEvent::Delta(piece) => {
                         accumulated.push_str(&piece);
                         on_delta(&piece);
                     }
+                    AnthropicSseEvent::StopReason(reason) => {
+                        stop_reason = Some(reason);
+                    }
+                    AnthropicSseEvent::Error(msg) => {
+                        stream_error = Some(msg);
+                        break;
+                    }
                 }
             }
         }
 
-        if !done {
+        if !saw_message_stop && stream_error.is_none() {
             if let Some(tail) = decoder.finish() {
-                if let AnthropicSseEvent::Delta(piece) = parse_anthropic_sse_line(&tail) {
-                    accumulated.push_str(&piece);
-                    on_delta(&piece);
+                match parse_anthropic_sse_line(&tail) {
+                    AnthropicSseEvent::Ignore => {}
+                    AnthropicSseEvent::Done => {
+                        saw_message_stop = true;
+                    }
+                    AnthropicSseEvent::Delta(piece) => {
+                        accumulated.push_str(&piece);
+                        on_delta(&piece);
+                    }
+                    AnthropicSseEvent::StopReason(reason) => {
+                        stop_reason = Some(reason);
+                    }
+                    AnthropicSseEvent::Error(msg) => {
+                        stream_error = Some(msg);
+                    }
                 }
             }
         }
 
+        Ok(self.finalize_stream(
+            req,
+            &accumulated,
+            saw_message_stop,
+            stop_reason.as_deref(),
+            stream_error.as_deref(),
+            start,
+        ))
+    }
+
+    fn finalize_stream(
+        &self,
+        req: &TranslationRequest,
+        accumulated: &str,
+        saw_message_stop: bool,
+        stop_reason: Option<&str>,
+        stream_error: Option<&str>,
+        start: Instant,
+    ) -> TranslationResult {
+        if let Some(err) = stream_error {
+            return TranslationResult::error(
+                &req.text,
+                format!("Anthropic 流式响应错误: {err}"),
+                &self.config.name,
+            );
+        }
+        if stop_reason == Some("max_tokens") {
+            return TranslationResult::error(
+                &req.text,
+                "Anthropic 流式输出因达到 max_tokens 上限被截断，未缓存",
+                &self.config.name,
+            );
+        }
+        if !saw_message_stop {
+            return TranslationResult::error(
+                &req.text,
+                "Anthropic 流式响应意外中断（未收到 message_stop），结果不完整",
+                &self.config.name,
+            );
+        }
         if accumulated.trim().is_empty() {
-            Ok(TranslationResult::error(
+            TranslationResult::error(
                 &req.text,
                 "流式响应为空，未收到有效译文",
                 &self.config.name,
-            ))
+            )
         } else {
-            Ok(self.build_success_result(req, &accumulated, start))
+            self.build_success_result(req, accumulated, start)
         }
     }
 
@@ -407,10 +517,69 @@ mod tests {
                     break;
                 }
                 AnthropicSseEvent::Delta(piece) => out.push_str(&piece),
+                AnthropicSseEvent::StopReason(_) | AnthropicSseEvent::Error(_) => {}
             }
         }
         assert!(stopped);
         assert_eq!(out, "你好，世界");
+    }
+
+    #[test]
+    fn anthropic_rejects_early_eof_max_tokens_and_error_events() {
+        let translator = AnthropicTranslator::new(ProviderConfig {
+            name: "anthropic".into(),
+            provider_type: "anthropic".into(),
+            model: "claude-haiku-4-5".into(),
+            ..ProviderConfig::default()
+        });
+        let req = TranslationRequest::with_langs("Hello", "en", "zh-CN");
+
+        // Early EOF without message_stop
+        assert!(!translator
+            .finalize_stream(&req, "半截", false, Some("end_turn"), None, Instant::now())
+            .is_success());
+
+        // Truncated via max_tokens even with message_stop
+        assert!(!translator
+            .finalize_stream(&req, "半截", true, Some("max_tokens"), None, Instant::now())
+            .is_success());
+
+        // Valid completion
+        let ok = translator.finalize_stream(
+            &req,
+            "完整",
+            true,
+            Some("end_turn"),
+            None,
+            Instant::now(),
+        );
+        assert!(ok.is_success());
+        assert_eq!(ok.translated_text, "完整");
+
+        // Error event & malformed JSON
+        assert!(matches!(
+            parse_anthropic_sse_line(r#"data: {"type":"error","error":{"message":"overloaded"}}"#),
+            AnthropicSseEvent::Error(ref msg) if msg == "overloaded"
+        ));
+        assert!(matches!(
+            parse_anthropic_sse_line("data: {bad"),
+            AnthropicSseEvent::Error(_)
+        ));
+        assert_eq!(
+            parse_anthropic_sse_line(
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#
+            ),
+            AnthropicSseEvent::StopReason("max_tokens".into())
+        );
+
+        // Non-stream max_tokens
+        let trunc_body = serde_json::json!({
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "截断"}]
+        });
+        assert!(!translator
+            .parse_non_stream_body(&req, &trunc_body, Instant::now())
+            .is_success());
     }
 
     #[test]
