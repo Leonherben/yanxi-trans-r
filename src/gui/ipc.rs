@@ -154,6 +154,17 @@ fn apply_fetch_to_locked_state(
                 };
             }
         },
+        SelectionFetchResult::TooLong => {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
+            lock.status = TranslationStatus::Error {
+                original_text: String::new(),
+                message: format!(
+                    "选中文字超过安全上限（{} 字符），请分段翻译",
+                    crate::selection::MAX_SELECTION_CHARS
+                ),
+            };
+        }
         SelectionFetchResult::MissingWaylandTool => {
             lock.current_hash_key = None;
             lock.current_is_favorite = false;
@@ -213,7 +224,7 @@ pub(super) fn handle_ipc_command(
                 Ok(mut lock) => {
                     lock.mark_shown(std::time::Instant::now());
                     lock.should_update_pos = true;
-                    lock.pending_win32_show = Some(true);
+                    lock.queue_win32_show(true);
                     (
                         lock.x11_window,
                         lock.win32_hwnd,

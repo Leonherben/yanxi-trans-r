@@ -107,6 +107,57 @@ pub fn validate_hotkey(s: &str) -> Result<(), String> {
     parse_parts(s).map(|_| ())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn match_x11_keysym_level(
+    parsed: ParsedHotkey,
+    base_mask: u16,
+    syms: &[u32],
+    chunk: &[u32],
+) -> Option<u16> {
+    match parsed.key {
+        HotkeyKey::Char(ch) if !ch.is_ascii_alphabetic() => {
+            if chunk.first().is_some_and(|sym| syms.contains(sym)) {
+                Some(base_mask)
+            } else if chunk.get(1).is_some_and(|sym| syms.contains(sym)) {
+                // Shifted symbol/punctuation keysym lives in column 1: require Shift modifier.
+                Some(base_mask | 1)
+            } else {
+                None
+            }
+        }
+        _ => chunk
+            .iter()
+            .any(|sym| syms.contains(sym))
+            .then_some(base_mask),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn merge_vk_key_scan_mods(
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    win: bool,
+    scan: i16,
+) -> Result<(bool, bool, bool, bool, u32), String> {
+    if scan == -1 {
+        return Err("当前键盘布局不支持该快捷键按键".into());
+    }
+    let raw = scan as u16;
+    let vk = u32::from(raw & 0xff);
+    let shift_state = (raw >> 8) & 0xff;
+    if (shift_state & !0x07) != 0 {
+        return Err("当前键盘布局需要额外输入法修饰键，不支持作为全局快捷键".into());
+    }
+    Ok((
+        alt || (shift_state & 0x04) != 0,
+        ctrl || (shift_state & 0x02) != 0,
+        shift || (shift_state & 0x01) != 0,
+        win,
+        vk,
+    ))
+}
+
 #[cfg(target_os = "linux")]
 fn to_x11_parts(parsed: ParsedHotkey) -> (ModMask, Vec<u32>) {
     let mut mask = 0u16;
@@ -158,14 +209,17 @@ fn desired_bindings(
     min_kc: u8,
     hotkey: &str,
 ) -> Result<Bindings, String> {
-    let (mask, syms) = to_x11_parts(parse_parts(hotkey)?);
+    let parsed = parse_parts(hotkey)?;
+    let (mask, syms) = to_x11_parts(parsed);
     let width = mapping.keysyms_per_keycode as usize;
     if width == 0 {
         return Err("读取键盘映射失败".into());
     }
     let mut result = Vec::new();
     for (idx, chunk) in mapping.keysyms.chunks(width).enumerate() {
-        if chunk.iter().any(|sym| syms.contains(sym)) {
+        if let Some(effective_mask) =
+            match_x11_keysym_level(parsed, u16::from(mask), &syms, chunk)
+        {
             let kc = min_kc.checked_add(idx as u8).ok_or("键盘映射无效")?;
             for locks in [
                 0,
@@ -173,7 +227,7 @@ fn desired_bindings(
                 u16::from(ModMask::LOCK),
                 u16::from(ModMask::M2 | ModMask::LOCK),
             ] {
-                result.push((kc, mask | locks));
+                result.push((kc, ModMask::from(effective_mask | locks)));
             }
         }
     }
@@ -231,12 +285,13 @@ pub fn start_global_hotkey_listener<F, S>(
     on_status: S,
 ) where
     F: Fn() + Send + Sync + 'static,
-    S: Fn(bool, String) + Send + Sync + 'static,
+    S: Fn(bool, String, String) + Send + Sync + 'static,
 {
     let on_status = Arc::new(on_status);
     #[cfg(target_os = "linux")]
     {
         let report = Arc::clone(&on_status);
+        let initial_for_err = initial_hotkey.clone();
         let spawned = std::thread::Builder::new()
             .name("yanxi-x11-hotkey".into())
             .spawn(move || {
@@ -265,11 +320,12 @@ pub fn start_global_hotkey_listener<F, S>(
                                 });
                             match result {
                                 Ok(()) => {
-                                    current = key;
-                                    report(true, format!("快捷键已就绪：{current}"));
+                                    current = key.clone();
+                                    report(true, key, format!("快捷键已就绪：{current}"));
                                 }
                                 Err(e) => report(
                                     false,
+                                    key,
                                     if current.is_empty() {
                                         e
                                     } else {
@@ -310,11 +366,11 @@ pub fn start_global_hotkey_listener<F, S>(
                     Ok(())
                 };
                 if let Err(e) = run() {
-                    report(false, e);
+                    report(false, initial_for_err, e);
                 }
             });
         if let Err(e) = spawned {
-            on_status(false, format!("启动热键监听线程失败：{e}"));
+            on_status(false, String::new(), format!("启动热键监听线程失败：{e}"));
         }
     }
     #[cfg(windows)]
@@ -336,19 +392,10 @@ pub fn start_global_hotkey_listener<F, S>(
 
         fn to_windows_hotkey(hotkey: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
             let parsed = parse_parts(hotkey)?;
-            let mut mods = MOD_NOREPEAT;
-            if parsed.alt {
-                mods |= MOD_ALT;
-            }
-            if parsed.ctrl {
-                mods |= MOD_CONTROL;
-            }
-            if parsed.shift {
-                mods |= MOD_SHIFT;
-            }
-            if parsed.win {
-                mods |= MOD_WIN;
-            }
+            let mut alt = parsed.alt;
+            let mut ctrl = parsed.ctrl;
+            let mut shift = parsed.shift;
+            let mut win = parsed.win;
             let vk = match parsed.key {
                 HotkeyKey::Space => u32::from(VK_SPACE.0),
                 HotkeyKey::Tab => u32::from(VK_TAB.0),
@@ -362,12 +409,30 @@ pub fn start_global_hotkey_listener<F, S>(
                 HotkeyKey::Char(ch) if ch.is_ascii_digit() => u32::from(ch),
                 HotkeyKey::Char(ch) => {
                     let scan = unsafe { VkKeyScanW(u16::from(ch)) };
-                    if scan == -1 {
-                        return Err(format!("当前键盘布局不支持快捷键按键：{}", ch as char));
-                    }
-                    u32::from((scan as u16) & 0xff)
+                    let (m_alt, m_ctrl, m_shift, m_win, vk) =
+                        merge_vk_key_scan_mods(alt, ctrl, shift, win, scan).map_err(|e| {
+                            format!("{e}：{}", ch as char)
+                        })?;
+                    alt = m_alt;
+                    ctrl = m_ctrl;
+                    shift = m_shift;
+                    win = m_win;
+                    vk
                 }
             };
+            let mut mods = MOD_NOREPEAT;
+            if alt {
+                mods |= MOD_ALT;
+            }
+            if ctrl {
+                mods |= MOD_CONTROL;
+            }
+            if shift {
+                mods |= MOD_SHIFT;
+            }
+            if win {
+                mods |= MOD_WIN;
+            }
             Ok((mods, vk))
         }
 
@@ -408,7 +473,7 @@ pub fn start_global_hotkey_listener<F, S>(
                                     }
                                     *next_id = if candidate_id == 1 { 2 } else { 1 };
                                     *current_key = key.clone();
-                                    report(true, format!("快捷键已就绪：{key}"));
+                                    report(true, key.clone(), format!("快捷键已就绪：{key}"));
                                 }
                                 Err(e) => {
                                     let base = format!(
@@ -419,7 +484,7 @@ pub fn start_global_hotkey_listener<F, S>(
                                     } else {
                                         format!("{base}；原快捷键已保留（当前仍为 {current_key}）")
                                     };
-                                    report(false, msg);
+                                    report(false, key, msg);
                                 }
                             }
                         }
@@ -429,7 +494,7 @@ pub fn start_global_hotkey_listener<F, S>(
                             } else {
                                 format!("{e}（当前仍为 {current_key}）")
                             };
-                            report(false, msg);
+                            report(false, key, msg);
                         }
                     }
                 };
@@ -492,14 +557,14 @@ pub fn start_global_hotkey_listener<F, S>(
                 }
             }
             Err(e) => {
-                on_status(false, format!("启动热键监听线程失败：{e}"));
+                on_status(false, String::new(), format!("启动热键监听线程失败：{e}"));
             }
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (initial_hotkey, hotkey_rx, on_toggle);
-        on_status(false, "当前平台暂未实现全局快捷键监听".into());
+        on_status(false, String::new(), "当前平台暂未实现全局快捷键监听".into());
     }
 }
 
@@ -553,5 +618,29 @@ mod tests {
         assert_eq!(parse_hotkey_str("super+f1"), (ModMask::M4, vec![0xffbe]));
         assert_eq!(parse_hotkey_str("<alt>+q"), (mask, syms));
         assert!(parse_hotkey_str("invalid").1.is_empty());
+    }
+
+    #[test]
+    fn shifted_symbol_keys_merge_required_shift_modifiers() {
+        // VkKeyScanW('!') on US layout returns 0x0131: high byte 0x01 (Shift), low byte 0x31 ('1').
+        let (alt, ctrl, shift, win, vk) =
+            merge_vk_key_scan_mods(true, false, false, false, 0x0131).unwrap();
+        assert!((alt, ctrl, shift, win, vk) == (true, false, true, false, 0x31));
+
+        assert!(merge_vk_key_scan_mods(true, false, false, false, -1).is_err());
+
+        // X11 keysym level 1 ('!') requires Shift (bit 0) merged into base mask (Alt = 0x8).
+        let parsed = parse_parts("alt+!").unwrap();
+        let chunk = [0x31u32, 0x21u32, 0, 0];
+        assert_eq!(
+            match_x11_keysym_level(parsed, 1 << 3, &[0x21], &chunk),
+            Some((1 << 3) | 1)
+        );
+        // Level 2+ only keysym should not bind unshifted.
+        let level2_only = [0x31u32, 0x40u32, 0x21u32, 0];
+        assert_eq!(
+            match_x11_keysym_level(parsed, 1 << 3, &[0x21], &level2_only),
+            None
+        );
     }
 }

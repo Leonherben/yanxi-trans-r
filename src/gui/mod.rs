@@ -48,8 +48,8 @@ pub fn run_gui_with_options(
     let instance_check = match SingleInstance::check_or_send("yanxi", ipc_to_send) {
         Ok(check) => check,
         Err(e) => {
-            eprintln!("[Yanxi] ⚠️ 进程锁初始化提示: {e}");
-            return Ok(());
+            eprintln!("[Yanxi] ⚠️ 进程锁/IPC 初始化失败: {e}");
+            return Err(e);
         }
     };
 
@@ -190,16 +190,20 @@ pub fn run_gui_with_options(
                 triggered_at: std::time::Instant::now(),
             });
         },
-        move |ok, message| {
+        move |ok, hotkey, message| {
             println!("[Yanxi Hotkey] {message}");
-            let tip = if ok {
-                "言蹊翻译（已启用全局热键）"
-            } else {
-                "言蹊翻译（热键不可用，右键打开设置）"
-            };
-            platform::update_tray_tooltip(tray_hotkey_status.as_ref(), tip);
+            if ok && !hotkey.is_empty() {
+                let tip = format!("言蹊翻译 ({hotkey})");
+                platform::update_tray_tooltip(tray_hotkey_status.as_ref(), &tip);
+            }
             if let Ok(mut lock) = state_hotkey_status.lock() {
-                lock.settings.hotkey_feedback = Some((ok, message));
+                if let Some(committed) =
+                    lock.apply_hotkey_registration_status(ok, &hotkey, message)
+                {
+                    if let Some(ref tx) = lock.tx_command {
+                        let _ = tx.send(GuiCommand::CommitHotkey(committed));
+                    }
+                }
                 lock.request_repaint();
             }
         },
@@ -227,13 +231,18 @@ pub fn run_gui_with_options(
             });
         })?;
 
+    let effective_visible = state
+        .lock()
+        .map(|l| l.is_visible)
+        .unwrap_or(!config.ui.start_hidden);
+
     // 7. 在主线程启动 eframe 原生无边框透明视口 (使用 OpenGL Glow 后端，配合 Utility/无任务栏窗口类型)
     let ScreenMetrics {
         origin: init_origin,
         size: init_screen,
         window_size: (init_w, init_h),
         scale: init_scale,
-    } = platform::initial_screen_metrics();
+    } = platform::initial_screen_metrics_for_config(&config);
 
     let (start_pos, start_size) = if let Ok(mut lock) = state.lock() {
         lock.screen_origin = init_origin;
@@ -275,6 +284,7 @@ pub fn run_gui_with_options(
         .with_min_inner_size([380.0, 220.0])
         .with_decorations(false)
         .with_transparent(true)
+        .with_visible(effective_visible)
         .with_window_level(initial_level)
         .with_active(false)
         .with_taskbar(false)
@@ -349,7 +359,7 @@ pub fn run_gui_with_options(
                             start_size.0.round() as i32,
                             start_size.1.round() as i32,
                         );
-                        if !config.ui.start_hidden {
+                        if effective_visible {
                             platform::win32_window::show_and_raise_win32(
                                 hwnd,
                                 initial_pinned,
@@ -457,11 +467,15 @@ pub(super) fn show_or_toggle_from_tray(
     let cursor_area = platform::cursor_pos_screen();
 
     let snapshot = if let Ok(mut lock) = state.lock() {
+        let now = std::time::Instant::now();
         if toggle_if_visible && lock.is_visible {
             lock.hide_explicit();
+        } else if toggle_if_visible && lock.should_coalesce_tray_toggle(now) {
+            // Outside-click already dismissed this popup moments ago (e.g. tray click race);
+            // coalesce instead of immediately toggling back to visible.
         } else {
             let was_visible = lock.is_visible;
-            lock.mark_shown(std::time::Instant::now());
+            lock.mark_shown(now);
             if !was_visible && !lock.is_pinned {
                 #[cfg(windows)]
                 if let Some((px, py, ox, oy, s_w, s_h)) = win32_cursor_area {
@@ -495,7 +509,7 @@ pub(super) fn show_or_toggle_from_tray(
                 }
             }
             on_show(&mut lock);
-            lock.pending_win32_show = Some(true);
+            lock.queue_win32_show(true);
         }
         Some((
             lock.is_visible,

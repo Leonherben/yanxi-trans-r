@@ -398,9 +398,21 @@ pub(crate) fn render_settings_view(
                                     .fallback_to_microsoft
                                     .then(|| "microsoft".to_string());
 
-                                // 同步更新快捷键配置
-                                if new_hotkey != config.selection.hotkey {
-                                    config.selection.hotkey = new_hotkey.clone();
+                                // 快捷键在全局监听线程确认注册成功后才落盘提交，失败时保留旧快捷键并允许重试
+                                config.selection.hotkey = lock.settings.committed_hotkey.clone();
+                                let needs_hotkey_update = new_hotkey
+                                    != lock.settings.committed_hotkey
+                                    || lock
+                                        .settings
+                                        .hotkey_feedback
+                                        .as_ref()
+                                        .is_some_and(|(ok, _)| !ok);
+                                if needs_hotkey_update {
+                                    lock.settings.pending_hotkey = Some(new_hotkey.clone());
+                                    lock.settings.hotkey_feedback = Some((
+                                        true,
+                                        format!("正在注册快捷键：{new_hotkey}..."),
+                                    ));
                                     lock.update_hotkey(&new_hotkey);
                                 }
 

@@ -1,9 +1,10 @@
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -11,12 +12,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync, WS_BORDER,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, WM_NULL,
+    WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 fn hwnd_from_isize(hwnd: isize) -> HWND {
@@ -94,8 +95,19 @@ pub(crate) fn ensure_borderless_popup_style_win32(hwnd: isize) {
 }
 
 pub(crate) fn wake_win32_window(hwnd: isize) {
+    // Post WM_NULL to wake the Win32 message loop without mutating visibility;
+    // the GUI thread owns all ShowWindow transitions.
     unsafe {
-        let _ = ShowWindowAsync(hwnd_from_isize(hwnd), SW_SHOWNOACTIVATE);
+        let _ = PostMessageW(Some(hwnd_from_isize(hwnd)), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub(crate) fn hide_win32(hwnd: isize) {
+    let handle = hwnd_from_isize(hwnd);
+    unsafe {
+        if IsWindowVisible(handle).as_bool() {
+            let _ = ShowWindow(handle, SW_HIDE);
+        }
     }
 }
 
@@ -197,6 +209,36 @@ pub(crate) fn cursor_pos_win32() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt).ok()? };
     Some((pt.x, pt.y))
+}
+
+pub(crate) fn monitor_work_area_for_point_if_available(
+    px: i32,
+    py: i32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONULL) };
+    if monitor.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        return None;
+    }
+    let w = (info.rcWork.right - info.rcWork.left).max(400) as f32;
+    let h = (info.rcWork.bottom - info.rcWork.top).max(300) as f32;
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let scale = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        (dpi_x as f32 / 96.0).max(1.0)
+    } else {
+        1.0
+    };
+    Some((info.rcWork.left as f32, info.rcWork.top as f32, w, h, scale))
 }
 
 pub(crate) fn monitor_work_area_for_point(px: i32, py: i32) -> (f32, f32, f32, f32) {

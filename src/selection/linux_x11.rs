@@ -288,9 +288,7 @@ pub fn get_current_selection_with_cancel(
                         return SelectionCapture::Empty;
                     }
                     if reply.bytes_after > 0 {
-                        return SelectionCapture::Selected(
-                            String::from_utf8_lossy(&reply.value).into_owned(),
-                        );
+                        return SelectionCapture::TooLong;
                     }
                     let text = if target == utf8 {
                         match String::from_utf8(reply.value) {
@@ -300,6 +298,9 @@ pub fn get_current_selection_with_cancel(
                     } else {
                         reply.value.into_iter().map(char::from).collect()
                     };
+                    if text.chars().count() > super::MAX_SELECTION_CHARS {
+                        return SelectionCapture::TooLong;
+                    }
                     return if text.trim().is_empty() {
                         SelectionCapture::Empty
                     } else {

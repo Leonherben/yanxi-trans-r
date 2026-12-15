@@ -64,6 +64,7 @@ pub enum GuiCommand {
         voice: TtsVoice,
     },
     SaveConfig(AppConfig),
+    CommitHotkey(String),
     SetSelectionMode(SelectionMode),
     OpenSettings,
     RefreshAutostart,
@@ -111,6 +112,10 @@ pub struct SettingsDraft {
     pub test_feedback: Option<(bool, String)>,
     /// Set by the hotkey registration callback, independently of config saving.
     pub hotkey_feedback: Option<(bool, String)>,
+    /// Last hotkey confirmed by the global hotkey registration thread.
+    pub committed_hotkey: String,
+    /// Pending hotkey awaiting registration confirmation before persistence.
+    pub pending_hotkey: Option<String>,
 }
 
 /// View state owned by the History & Favorites view.
@@ -165,7 +170,8 @@ pub struct SharedPopupState {
     pub tx_hotkey: Option<std::sync::mpsc::Sender<String>>,
     pub x11_window: Option<u32>,
     pub win32_hwnd: Option<isize>,
-    pub pending_win32_show: Option<bool>,
+    pub visibility_gen: u64,
+    pub pending_win32_show: Option<(u64, bool)>,
     pub pending_win32_quit: bool,
     pub screen_origin: (f32, f32),
     pub screen_size: (f32, f32),
@@ -250,6 +256,8 @@ impl SharedPopupState {
                 fallback_to_microsoft: config.fallback_provider.as_deref() == Some("microsoft"),
                 test_feedback: None,
                 hotkey_feedback: None,
+                committed_hotkey: config.selection.hotkey.clone(),
+                pending_hotkey: None,
             },
             fallback_notice: None,
             current_hash_key: None,
@@ -263,6 +271,7 @@ impl SharedPopupState {
             tx_hotkey: None,
             x11_window: None,
             win32_hwnd: None,
+            visibility_gen: 0,
             pending_win32_show: None,
             pending_win32_quit: false,
             screen_origin: (0.0, 0.0),
@@ -374,11 +383,44 @@ impl SharedPopupState {
 
     pub fn set_hidden_initial(&mut self) {
         self.is_visible = false;
+        self.visibility_gen = self.visibility_gen.wrapping_add(1);
         self.last_shown_at = None;
         self.last_auto_show = None;
         self.pending_win32_show = None;
         self.auto_selection_gate.set_visible(false);
         self.auto_selection_gate.clear_recent_dismiss();
+    }
+
+    pub fn queue_win32_show(&mut self, activate: bool) {
+        self.pending_win32_show = Some((self.visibility_gen, activate));
+    }
+
+    pub fn apply_hotkey_registration_status(
+        &mut self,
+        ok: bool,
+        hotkey: &str,
+        message: String,
+    ) -> Option<String> {
+        self.settings.hotkey_feedback = Some((ok, message));
+        if ok {
+            if !hotkey.is_empty() {
+                self.settings.committed_hotkey = hotkey.to_string();
+            }
+            if self.settings.pending_hotkey.as_deref() == Some(hotkey) {
+                self.settings.pending_hotkey = None;
+                return Some(hotkey.to_string());
+            }
+        } else if self.settings.pending_hotkey.as_deref() == Some(hotkey) {
+            self.settings.pending_hotkey = None;
+        }
+        None
+    }
+
+    pub fn should_coalesce_tray_toggle(&self, now: Instant) -> bool {
+        !self.is_visible
+            && self
+                .last_outside_dismiss_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250))
     }
 
     pub fn toggle_pin(&mut self) {
@@ -406,6 +448,7 @@ impl SharedPopupState {
 
     pub fn mark_shown_with_origin(&mut self, now: Instant, origin: ShowOrigin) {
         self.is_visible = true;
+        self.visibility_gen = self.visibility_gen.wrapping_add(1);
         self.last_shown_at = Some(now);
         self.last_show_origin = origin;
         if origin != ShowOrigin::AutoSelection {
@@ -462,6 +505,8 @@ impl SharedPopupState {
 
     pub fn hide_explicit(&mut self) {
         self.is_visible = false;
+        self.visibility_gen = self.visibility_gen.wrapping_add(1);
+        self.pending_win32_show = None;
         self.active_view = ActiveView::Translator;
         self.history.confirm_clear = false;
         self.last_auto_show = None;
@@ -474,6 +519,8 @@ impl SharedPopupState {
 
     pub fn dismiss_from_outside(&mut self, now: Instant) {
         self.is_visible = false;
+        self.visibility_gen = self.visibility_gen.wrapping_add(1);
+        self.pending_win32_show = None;
         self.active_view = ActiveView::Translator;
         self.history.confirm_clear = false;
         self.last_auto_show = None;
@@ -969,5 +1016,55 @@ mod tests {
 
         state.set_selection_mode(SelectionMode::Manual);
         assert!(!gate.should_capture_auto_selection(now + Duration::from_millis(800)));
+    }
+
+    #[test]
+    fn hotkey_commit_only_after_registration_succeeds_and_allows_retry() {
+        let config = AppConfig::default();
+        let mut state = SharedPopupState::new(&config);
+        assert_eq!(state.settings.committed_hotkey, "alt+q");
+
+        // Request a new hotkey; committed_hotkey stays "alt+q" until confirmed.
+        state.settings.pending_hotkey = Some("ctrl+alt+z".into());
+        assert_eq!(
+            state.apply_hotkey_registration_status(
+                false,
+                "ctrl+alt+z",
+                "快捷键注册失败".into()
+            ),
+            None
+        );
+        assert_eq!(state.settings.committed_hotkey, "alt+q");
+        assert_eq!(state.settings.pending_hotkey, None);
+        assert_eq!(
+            state.settings.hotkey_feedback,
+            Some((false, "快捷键注册失败".into()))
+        );
+
+        // Retry the exact same combo after conflict is resolved.
+        state.settings.pending_hotkey = Some("ctrl+alt+z".into());
+        assert_eq!(
+            state.apply_hotkey_registration_status(
+                true,
+                "ctrl+alt+z",
+                "快捷键已就绪：ctrl+alt+z".into()
+            ),
+            Some("ctrl+alt+z".into())
+        );
+        assert_eq!(state.settings.committed_hotkey, "ctrl+alt+z");
+        assert_eq!(state.settings.pending_hotkey, None);
+    }
+
+    #[test]
+    fn tray_toggle_coalesces_immediately_after_outside_dismiss() {
+        let mut config = AppConfig::default();
+        config.ui.start_hidden = false;
+        let mut state = SharedPopupState::new(&config);
+        let t0 = Instant::now();
+        state.mark_shown(t0);
+        state.dismiss_from_outside(t0 + Duration::from_millis(200));
+
+        assert!(state.should_coalesce_tray_toggle(t0 + Duration::from_millis(220)));
+        assert!(!state.should_coalesce_tray_toggle(t0 + Duration::from_millis(500)));
     }
 }

@@ -159,10 +159,9 @@ pub(crate) async fn handle_worker_events(
                             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(700));
                         if mode == SelectionMode::Companion
                             && !is_visible
-                            && !is_pinned
                             && !recently_auto_dismissed
                         {
-                            // 伴随阅读模式：悬浮窗未打开且未固定，静默不打扰
+                            // 伴随阅读模式：悬浮窗未打开（含已固定但显式隐藏），静默不打扰
                             continue;
                         }
 
@@ -195,7 +194,7 @@ pub(crate) async fn handle_worker_events(
                                     lock.window_pos = Some(target_pos);
                                     lock.should_update_pos = true;
                                 }
-                                lock.pending_win32_show = Some(false);
+                                lock.queue_win32_show(false);
                                 lock.mark_shown_with_origin(now, ShowOrigin::AutoSelection);
                                 lock.record_auto_show(&text, now);
                                 lock.edit_text = text.clone();
@@ -371,6 +370,10 @@ pub(crate) async fn handle_worker_events(
                         config = new_cfg;
                         println!("[Yanxi] 💾 配置已成功保存至磁盘");
                     }
+                    GuiCommand::CommitHotkey(hotkey) => {
+                        config.selection.hotkey = hotkey;
+                        let _ = config.save();
+                    }
                     GuiCommand::SetSelectionMode(mode) => {
                         config.selection.set_mode(mode);
                         let _ = config.save();
@@ -391,7 +394,7 @@ pub(crate) async fn handle_worker_events(
                             let active_p = lock.active_provider.clone();
                             lock.load_provider_settings(&config, &active_p);
                             lock.settings.autostart = autostart;
-                            lock.pending_win32_show = Some(true);
+                            lock.queue_win32_show(true);
                             lock.request_repaint();
                         }
                     }

@@ -89,7 +89,13 @@ pub(crate) fn run_command_with_limit(
     }
 
     let bytes = reader.join().unwrap_or_default();
+    if bytes.len() > max_bytes {
+        return SelectionFetchResult::TooLong;
+    }
     match decode_bounded_output(&bytes, max_bytes) {
+        Some(text) if text.chars().count() > super::MAX_SELECTION_CHARS => {
+            SelectionFetchResult::TooLong
+        }
         Some(text) => SelectionFetchResult::Text(text),
         None => SelectionFetchResult::Empty,
     }
@@ -114,6 +120,9 @@ pub fn read_primary_selection() -> SelectionFetchResult {
 pub fn read_clipboard_text() -> SelectionFetchResult {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if let Ok(text) = cb.get_text() {
+            if text.chars().count() > super::MAX_SELECTION_CHARS {
+                return SelectionFetchResult::TooLong;
+            }
             if !text.trim().is_empty() {
                 return SelectionFetchResult::Text(text);
             }

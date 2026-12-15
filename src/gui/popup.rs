@@ -34,11 +34,15 @@ pub struct PopupApp {
 
 impl PopupApp {
     pub fn new(state: Arc<Mutex<SharedPopupState>>, config: AppConfig) -> Self {
+        let initial_visible = state
+            .lock()
+            .map(|l| l.is_visible)
+            .unwrap_or(!config.ui.start_hidden);
         Self {
             state,
             config,
             show_key_plain: false,
-            last_visible: None,
+            last_visible: if initial_visible { None } else { Some(false) },
             last_pinned: None,
             last_theme_mode: None,
             last_resolved_dark: None,
@@ -111,6 +115,7 @@ struct PostRenderOps {
     win32_topmost: Option<(isize, bool)>,
     win32_move: Option<WindowMoveRequest<isize>>,
     win32_show: Option<(isize, bool, bool)>,
+    win32_hide: Option<isize>,
     win32_ensure_borderless: Option<isize>,
 }
 
@@ -138,6 +143,9 @@ fn execute_post_render_ops(ctx: &egui::Context, ops: PostRenderOps) {
         }
         if let Some((hwnd, always_on_top, activate)) = ops.win32_show {
             platform::win32_window::show_and_raise_win32(hwnd, always_on_top, activate);
+        }
+        if let Some(hwnd) = ops.win32_hide {
+            platform::win32_window::hide_win32(hwnd);
         }
     }
     #[cfg(not(windows))]
@@ -388,7 +396,12 @@ impl PopupApp {
 
         sync_window_level(&mut self.last_pinned, ctx, lock, &mut ops);
 
-        let pending_show = lock.pending_win32_show.take();
+        let pending_show = lock
+            .pending_win32_show
+            .take()
+            .and_then(|(gen_id, activate)| {
+                (gen_id == lock.visibility_gen && lock.is_visible).then_some(activate)
+            });
 
         // Window state is stored in physical pixels; one helper owns all conversions.
         if self.last_visible != Some(lock.is_visible) {
@@ -468,7 +481,10 @@ impl PopupApp {
                 self.drag_anchor = None;
                 lock.is_popup_open_in_ui = false;
                 self.need_win32_style_verify = false;
+                ops.win32_hide = lock.win32_hwnd;
             }
+        } else if !lock.is_visible {
+            ops.win32_hide = lock.win32_hwnd;
         } else if let Some(activate) = pending_show {
             if lock.is_visible {
                 self.need_win32_style_verify = lock.win32_hwnd.is_some();

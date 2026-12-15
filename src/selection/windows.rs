@@ -23,10 +23,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_QUIT,
-    WM_RBUTTONUP, WindowFromPoint,
+    CallNextHookEx, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WindowFromPoint,
 };
 
 use super::{
@@ -111,6 +111,24 @@ fn is_desktop_or_taskbar(hwnd: HWND) -> bool {
     )
 }
 
+fn is_taskbar_or_tray_window(hwnd: HWND) -> bool {
+    let is_tray_class = |h: HWND| {
+        matches!(
+            window_class_name(h).as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlWindow"
+                | "TrayNotifyWnd"
+        )
+    };
+    if is_tray_class(hwnd) {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    !root.0.is_null() && is_tray_class(root)
+}
+
 fn is_console_window(hwnd: HWND) -> bool {
     matches!(
         window_class_name(hwnd).as_str(),
@@ -118,7 +136,7 @@ fn is_console_window(hwnd: HWND) -> bool {
     )
 }
 
-fn read_uia_selection() -> Option<String> {
+fn read_uia_selection() -> Option<SelectionCapture> {
     // Use MTA for UIA calls on non-pumping worker threads so COM never stalls waiting on an STA loop.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _guard = if hr == S_OK || hr == S_FALSE {
@@ -146,10 +164,15 @@ fn read_uia_selection() -> Option<String> {
 
     let limit = (MAX_SELECTION_CHARS as i32) + 1;
     let mut parts = Vec::new();
+    let mut total_chars = 0usize;
     for idx in 0..len {
         if let Ok(range) = unsafe { ranges.GetElement(idx) } {
             if let Ok(bstr) = unsafe { range.GetText(limit) } {
                 let text = bstr.to_string();
+                total_chars = total_chars.saturating_add(text.chars().count());
+                if total_chars > MAX_SELECTION_CHARS {
+                    return Some(SelectionCapture::TooLong);
+                }
                 if !text.trim().is_empty() {
                     parts.push(text);
                 }
@@ -160,7 +183,12 @@ fn read_uia_selection() -> Option<String> {
     if parts.is_empty() {
         None
     } else {
-        Some(parts.join("\n"))
+        let joined = parts.join("\n");
+        if joined.chars().count() > MAX_SELECTION_CHARS {
+            Some(SelectionCapture::TooLong)
+        } else {
+            Some(SelectionCapture::Selected(joined))
+        }
     }
 }
 
@@ -532,6 +560,8 @@ fn read_via_clipboard_fallback(
             }
             if is_cancelled() {
                 SelectionCapture::Blocked(SelectionBlockReason::Cancelled)
+            } else if copied.chars().count() > MAX_SELECTION_CHARS {
+                SelectionCapture::TooLong
             } else if copied.trim().is_empty() {
                 SelectionCapture::Empty
             } else {
@@ -561,11 +591,15 @@ pub fn get_current_selection_with_cancel(
     if is_cancelled() {
         return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
     }
-    if let Some(text) = read_uia_selection() {
-        if is_cancelled() {
-            return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+    match read_uia_selection() {
+        Some(SelectionCapture::Selected(text)) => {
+            if is_cancelled() {
+                return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+            }
+            return SelectionCapture::Selected(text);
         }
-        return SelectionCapture::Selected(text);
+        Some(capture) => return capture,
+        None => {}
     }
     read_via_clipboard_fallback(true, is_cancelled)
 }
@@ -709,7 +743,15 @@ impl SelectionListener for WindowsSelectionListener {
                     }
                     let mut latest_gen = match latest.kind {
                         TriggerKind::OutsideClick => {
-                            let _ = tx.send(SelectionEvent::OutsideClick { pos: latest.pos });
+                            let at_point = unsafe {
+                                WindowFromPoint(POINT {
+                                    x: latest.pos.0,
+                                    y: latest.pos.1,
+                                })
+                            };
+                            if !is_taskbar_or_tray_window(at_point) {
+                                let _ = tx.send(SelectionEvent::OutsideClick { pos: latest.pos });
+                            }
                             continue;
                         }
                         TriggerKind::Selection { generation } => generation,
@@ -731,7 +773,17 @@ impl SelectionListener for WindowsSelectionListener {
                         while let Ok(newer) = trigger_rx.try_recv() {
                             match newer.kind {
                                 TriggerKind::OutsideClick => {
-                                    let _ = tx.send(SelectionEvent::OutsideClick { pos: newer.pos });
+                                    let at_point = unsafe {
+                                        WindowFromPoint(POINT {
+                                            x: newer.pos.0,
+                                            y: newer.pos.1,
+                                        })
+                                    };
+                                    if !is_taskbar_or_tray_window(at_point) {
+                                        let _ = tx.send(SelectionEvent::OutsideClick {
+                                            pos: newer.pos,
+                                        });
+                                    }
                                 }
                                 TriggerKind::Selection { generation } => {
                                     latest = newer;
@@ -767,7 +819,8 @@ impl SelectionListener for WindowsSelectionListener {
                     }
 
                     let text = match read_uia_selection() {
-                        Some(raw) => Some(raw),
+                        Some(SelectionCapture::Selected(raw)) => Some(raw),
+                        Some(_) => None,
                         None => {
                             if !should_emit_auto_selection(
                                 &GLOBAL_CAPTURE_GEN,

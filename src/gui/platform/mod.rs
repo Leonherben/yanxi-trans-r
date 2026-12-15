@@ -10,7 +10,7 @@ pub(crate) mod x11_window;
 
 use std::sync::Arc;
 
-use crate::config::SelectionMode;
+use crate::config::{AppConfig, SelectionMode};
 use crate::gui::state::SharedPopupState;
 
 #[derive(Clone)]
@@ -123,6 +123,41 @@ pub fn default_window_size_for_dpi(screen_w: f32, screen_h: f32, dpi_scale: f32)
     let scale = dpi_scale.max(1.0);
     let (lw, lh) = default_window_size(screen_w / scale, screen_h / scale);
     ((lw * scale).round(), (lh * scale).round())
+}
+
+pub(crate) fn initial_screen_metrics_for_config(config: &AppConfig) -> ScreenMetrics {
+    if config.ui.pinned {
+        if let Some((px, py)) = config.ui.pinned_pos {
+            let (w, h) = config.ui.pinned_size.unwrap_or((500.0, 320.0));
+            let cx = (px + w * 0.5).round() as i32;
+            let cy = (py + h * 0.5).round() as i32;
+            #[cfg(windows)]
+            if let Some((ox, oy, sw, sh, scale)) =
+                win32_window::monitor_work_area_for_point_if_available(cx, cy)
+            {
+                return ScreenMetrics {
+                    origin: (ox, oy),
+                    size: (sw, sh),
+                    window_size: default_window_size_for_dpi(sw, sh, scale),
+                    scale,
+                };
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(metrics) = x11_window::initial_screen_metrics_x11() {
+                let (origin, size) = work_area_for_point(
+                    (cx, cy),
+                    (metrics.origin, metrics.size),
+                );
+                return ScreenMetrics {
+                    origin,
+                    size,
+                    window_size: default_window_size_for_dpi(size.0, size.1, metrics.scale),
+                    scale: metrics.scale,
+                };
+            }
+        }
+    }
+    initial_screen_metrics()
 }
 
 pub(crate) fn initial_screen_metrics() -> ScreenMetrics {
@@ -396,7 +431,7 @@ pub(crate) fn prepare_hotkey_follow(
         };
 
     if lock.is_visible {
-        lock.pending_win32_show = Some(true);
+        lock.queue_win32_show(true);
     }
 
     HotkeyFollowPlan {

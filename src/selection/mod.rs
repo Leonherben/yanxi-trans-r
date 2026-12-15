@@ -116,8 +116,12 @@ impl AutoSelectionGate {
             SelectionMode::Manual => false,
             SelectionMode::Automatic => true,
             SelectionMode::Companion => {
-                if self.visible.load(Ordering::Acquire) || self.pinned.load(Ordering::Acquire) {
+                if self.visible.load(Ordering::Acquire) {
                     return true;
+                }
+                if self.pinned.load(Ordering::Acquire) {
+                    // An explicitly hidden pinned popup stays silent in Companion mode until shown again.
+                    return false;
                 }
                 let until = self.recent_dismiss_until_ms.load(Ordering::Acquire);
                 if until == 0 {
@@ -243,6 +247,7 @@ impl SelectionBlockReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionCapture {
     Selected(String),
+    TooLong,
     Empty,
     Blocked(SelectionBlockReason),
     TimedOut,
@@ -260,6 +265,9 @@ impl SelectionCapture {
     pub fn user_notice(&self) -> Option<String> {
         match self {
             Self::Selected(_) | Self::Empty => None,
+            Self::TooLong => Some(format!(
+                "选中文字超过安全上限（{MAX_SELECTION_CHARS} 字符），请分段翻译"
+            )),
             Self::Blocked(SelectionBlockReason::Cancelled) => None,
             Self::Blocked(reason) => Some(reason.user_message().to_owned()),
             Self::TimedOut => Some("等待取词响应超时，请松开修饰键重试或手动复制后翻译".into()),
@@ -271,6 +279,7 @@ impl SelectionCapture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionFetchResult {
     Text(String),
+    TooLong,
     Empty,
     MissingWaylandTool,
     Blocked(SelectionBlockReason),
@@ -283,6 +292,7 @@ impl SelectionFetchResult {
         match capture {
             SelectionCapture::Selected(text) if !text.trim().is_empty() => Self::Text(text),
             SelectionCapture::Selected(_) | SelectionCapture::Empty => Self::Empty,
+            SelectionCapture::TooLong => Self::TooLong,
             SelectionCapture::Blocked(reason) => Self::Blocked(reason),
             SelectionCapture::TimedOut => Self::TimedOut,
             SelectionCapture::Failed(msg) => Self::Failed(msg),
@@ -340,6 +350,9 @@ pub fn read_clipboard_text() -> SelectionFetchResult {
     {
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(text) = cb.get_text() {
+                if text.chars().count() > MAX_SELECTION_CHARS {
+                    return SelectionFetchResult::TooLong;
+                }
                 if !text.trim().is_empty() {
                     return SelectionFetchResult::Text(text);
                 }
@@ -505,7 +518,8 @@ mod tests {
         gate.set_pinned(false);
         assert!(gate.should_capture_auto_selection(t0));
 
-        // Companion mode gates on visible, pinned, or recent outside-click dismiss.
+        // Companion mode gates on visible or recent outside-click dismiss;
+        // an explicitly hidden pinned popup must NOT auto-wake.
         gate.set_mode(SelectionMode::Companion);
         assert!(!gate.should_capture_auto_selection(t0));
         gate.set_visible(true);
@@ -513,7 +527,7 @@ mod tests {
         gate.set_visible(false);
         assert!(!gate.should_capture_auto_selection(t0));
         gate.set_pinned(true);
-        assert!(gate.should_capture_auto_selection(t0));
+        assert!(!gate.should_capture_auto_selection(t0));
         gate.set_pinned(false);
         assert!(!gate.should_capture_auto_selection(t0));
 
@@ -539,5 +553,16 @@ mod tests {
         assert_eq!(second, 2);
         assert!(!capture_gen.is_current(first));
         assert!(capture_gen.is_current(second));
+    }
+
+    #[test]
+    fn truncation_and_leading_whitespace_cannot_bypass_max_selection() {
+        assert_eq!(
+            SelectionFetchResult::from_capture(SelectionCapture::TooLong),
+            SelectionFetchResult::TooLong
+        );
+        assert!(SelectionCapture::TooLong.user_notice().is_some());
+        let over_limit = "a".repeat(MAX_SELECTION_CHARS + 1);
+        assert!(validate_selection_text(&over_limit).is_err());
     }
 }
