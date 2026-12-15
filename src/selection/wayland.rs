@@ -2,7 +2,7 @@ use std::io::{ErrorKind, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::SelectionFetchResult;
+use super::{SelectionCapture, SelectionFetchResult};
 
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -96,11 +96,12 @@ pub(crate) fn run_command_with_limit(
 }
 
 pub fn read_primary_selection() -> SelectionFetchResult {
-    if let Some(text) = super::linux_x11::get_current_selection() {
+    let x11 = super::linux_x11::get_current_selection();
+    if let SelectionCapture::Selected(text) = x11 {
         return SelectionFetchResult::Text(text);
     }
     if !has_wayland_display() {
-        return SelectionFetchResult::Empty;
+        return SelectionFetchResult::from_capture(x11);
     }
     run_command_with_limit(
         "wl-paste",

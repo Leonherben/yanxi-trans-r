@@ -124,7 +124,7 @@ pub fn run_gui_with_options(
                 let cursor_ctx = platform::capture_hotkey_cursor_context();
 
                 let plan = state_hotkey.lock().ok().map(|mut lock| {
-                    apply_hotkey_selection(&mut lock, selection.as_deref());
+                    apply_hotkey_selection(&mut lock, selection);
                     platform::prepare_hotkey_follow(&mut lock, cursor_ctx)
                 });
 

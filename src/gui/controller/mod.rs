@@ -8,14 +8,14 @@ use crate::config::{AppConfig, SelectionMode};
 use crate::gui::platform;
 use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
 use crate::models::TranslationRequest;
-use crate::selection::SelectionEvent;
+use crate::selection::{SelectionBlockReason, SelectionCapture, SelectionEvent};
 
 use translation::{TranslationJob, TranslationRouter, spawn_translation_task};
 
-pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Option<&str>) {
+pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, capture: SelectionCapture) {
     let now = std::time::Instant::now();
-    match selection {
-        Some(text) => match crate::selection::validate_selection_text(text) {
+    match capture {
+        SelectionCapture::Selected(text) => match crate::selection::validate_selection_text(&text) {
             Ok(clean)
                 if state.is_visible
                     && clean == state.edit_text
@@ -41,12 +41,29 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, selection: Op
                 };
             }
         },
-        None => {
+        SelectionCapture::Empty => {
             if state.is_visible {
                 state.hide_explicit();
             } else {
                 state.mark_shown(now);
             }
+        }
+        SelectionCapture::Blocked(SelectionBlockReason::Cancelled) => {
+            return;
+        }
+        other => {
+            let message = other
+                .user_notice()
+                .unwrap_or_else(|| "无法读取当前选区，请手动复制后翻译".into());
+            state.mark_shown(now);
+            state.active_view = ActiveView::Translator;
+            state.current_hash_key = None;
+            state.current_is_favorite = false;
+            state.fallback_notice = None;
+            state.status = TranslationStatus::Error {
+                original_text: String::new(),
+                message,
+            };
         }
     }
     state.request_repaint();

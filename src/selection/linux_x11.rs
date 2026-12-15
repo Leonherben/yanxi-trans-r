@@ -12,7 +12,10 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::rust_connection::{DefaultStream, PollMode, Stream};
 use x11rb::utils::RawFdContainer;
 
-use super::{SelectionDedup, SelectionEvent, SelectionListener, sanitize_selection_text};
+use super::{
+    SelectionBlockReason, SelectionCapture, SelectionDedup, SelectionEvent, SelectionListener,
+    sanitize_selection_text,
+};
 
 /// x11rb's default poll can wait indefinitely. This stream bounds handshake,
 /// property replies, and flushing as well as the selection notification itself.
@@ -103,16 +106,32 @@ fn connect_local_deadline(path: &str, deadline: Instant) -> Option<std::os::unix
 
 /// Direct PRIMARY conversion avoids arboard's unspecified blocking timeout.
 /// No helper threads, processes, or CLIPBOARD requests are created.
-pub fn get_current_selection() -> Option<String> {
+pub fn get_current_selection() -> SelectionCapture {
+    get_current_selection_with_cancel(&|| false)
+}
+
+/// Cancellable PRIMARY selection capture for Linux X11/XWayland.
+pub fn get_current_selection_with_cancel(
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> SelectionCapture {
     use x11rb::reexports::x11rb_protocol::{parse_display, xauth};
+    if is_cancelled() {
+        return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+    }
     let deadline = Instant::now() + Duration::from_millis(500);
-    let display = parse_display::parse_display(None).ok()?;
+    let display = match parse_display::parse_display(None) {
+        Ok(d) => d,
+        Err(_) => return SelectionCapture::Failed("无法连接 X11 显示服务".into()),
+    };
     let screen_num = usize::from(display.screen);
     // Only Unix sockets and numeric TCP addresses: avoid unbounded DNS/connect.
     let mut connected = None;
     for addr in display.connect_instruction() {
+        if is_cancelled() {
+            return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+        }
         if Instant::now() >= deadline {
-            return None;
+            return SelectionCapture::TimedOut;
         }
         let candidate = match addr {
             parse_display::ConnectAddress::Socket(path) => connect_local_deadline(&path, deadline)
@@ -121,7 +140,10 @@ pub fn get_current_selection() -> Option<String> {
                 let ip = if host == "localhost" {
                     std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
                 } else {
-                    host.parse::<std::net::IpAddr>().ok()?
+                    match host.parse::<std::net::IpAddr>() {
+                        Ok(ip) => ip,
+                        Err(_) => continue,
+                    }
                 };
                 let socket = std::net::SocketAddr::new(ip, port);
                 let timeout = deadline.saturating_duration_since(Instant::now());
@@ -136,60 +158,108 @@ pub fn get_current_selection() -> Option<String> {
             break;
         }
     }
-    let (inner, (family, address)) = connected?;
+    let Some((inner, (family, address))) = connected else {
+        return if Instant::now() >= deadline {
+            SelectionCapture::TimedOut
+        } else {
+            SelectionCapture::Failed("连接 X11 选区服务失败".into())
+        };
+    };
     let (auth_name, auth_data) = xauth::get_auth(family, &address, display.display)
         .ok()
         .flatten()
         .unwrap_or_default();
-    let conn = RustConnection::connect_to_stream_with_auth_info(
+    let conn = match RustConnection::connect_to_stream_with_auth_info(
         DeadlineStream { inner, deadline },
         screen_num,
         auth_name,
         auth_data,
-    )
-    .ok()?;
+    ) {
+        Ok(c) => c,
+        Err(_) => {
+            return if Instant::now() >= deadline {
+                SelectionCapture::TimedOut
+            } else {
+                SelectionCapture::Failed("建立 X11 选区连接失败".into())
+            };
+        }
+    };
     let root = conn.setup().roots[screen_num].root;
-    let window = conn.generate_id().ok()?;
-    conn.create_window(
-        x11rb::COPY_DEPTH_FROM_PARENT,
-        window,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        0,
-        &CreateWindowAux::new(),
-    )
-    .ok()?
-    .check()
-    .ok()?;
+    let Ok(window) = conn.generate_id() else {
+        return SelectionCapture::Failed("创建 X11 选区辅助窗口失败".into());
+    };
+    if conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .ok()
+        .and_then(|cookie| cookie.check().ok())
+        .is_none()
+    {
+        return SelectionCapture::Failed("初始化 X11 选区辅助窗口失败".into());
+    }
     // Dropping this private connection destroys its auxiliary window even on timeout.
     let primary = u32::from(AtomEnum::PRIMARY);
-    if conn.get_selection_owner(primary).ok()?.reply().ok()?.owner == 0 {
-        return None;
+    let owner = match conn
+        .get_selection_owner(primary)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    {
+        Some(reply) => reply.owner,
+        None => {
+            return if Instant::now() >= deadline {
+                SelectionCapture::TimedOut
+            } else {
+                SelectionCapture::Failed("查询 X11 选区归属失败".into())
+            };
+        }
+    };
+    if owner == 0 {
+        return SelectionCapture::Empty;
     }
-    let utf8 = conn
+    let Some(utf8) = conn
         .intern_atom(false, b"UTF8_STRING")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let property = conn
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+    else {
+        return SelectionCapture::Failed("获取 X11 UTF8_STRING 原子失败".into());
+    };
+    let Some(property) = conn
         .intern_atom(false, b"YANXI_CURRENT_SELECTION")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+    else {
+        return SelectionCapture::Failed("获取 X11 选区属性原子失败".into());
+    };
     for target in [utf8, u32::from(AtomEnum::STRING)] {
-        conn.convert_selection(window, primary, target, property, x11rb::CURRENT_TIME)
-            .ok()?;
-        conn.flush().ok()?;
+        if is_cancelled() {
+            return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+        }
+        if conn
+            .convert_selection(window, primary, target, property, x11rb::CURRENT_TIME)
+            .is_err()
+            || conn.flush().is_err()
+        {
+            return SelectionCapture::Failed("请求 X11 选区转换失败".into());
+        }
         while Instant::now() < deadline {
-            match conn.poll_for_event().ok()? {
-                Some(x11rb::protocol::Event::SelectionNotify(event))
+            if is_cancelled() {
+                return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
+            }
+            match conn.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
                     if event.requestor == window
                         && event.selection == primary
                         && event.target == target =>
@@ -197,10 +267,10 @@ pub fn get_current_selection() -> Option<String> {
                     if event.property == 0 {
                         break;
                     }
-                    // Read enough to let the validator report >3000 characters, never truncate
+                    // Read enough to let the validator report >MAX_SELECTION_CHARS, never truncate
                     // an oversized property into apparently valid input. INCR is unsupported.
                     let limit = (super::MAX_SELECTION_CHARS + 1) * 4;
-                    let reply = conn
+                    let Ok(reply) = conn
                         .get_property(
                             true,
                             window,
@@ -209,30 +279,43 @@ pub fn get_current_selection() -> Option<String> {
                             0,
                             limit.div_ceil(4) as u32,
                         )
-                        .ok()?
-                        .reply()
-                        .ok()?;
+                        .and_then(|c| c.reply())
+                    else {
+                        return SelectionCapture::Failed("读取 X11 选区属性失败".into());
+                    };
                     if reply.format != 8 || reply.type_ != target {
-                        return None;
+                        return SelectionCapture::Empty;
                     }
                     if reply.bytes_after > 0 {
-                        // At least 12004 bytes => at least 3001 Unicode characters.
-                        // Return the actual prefix, which validation will reject as too long.
-                        return Some(String::from_utf8_lossy(&reply.value).into_owned());
+                        return SelectionCapture::Selected(
+                            String::from_utf8_lossy(&reply.value).into_owned(),
+                        );
                     }
                     let text = if target == utf8 {
-                        String::from_utf8(reply.value).ok()?
+                        match String::from_utf8(reply.value) {
+                            Ok(s) => s,
+                            Err(_) => return SelectionCapture::Failed("选区内容 UTF-8 解码失败".into()),
+                        }
                     } else {
                         reply.value.into_iter().map(char::from).collect()
                     };
-                    return (!text.trim().is_empty()).then_some(text);
+                    return if text.trim().is_empty() {
+                        SelectionCapture::Empty
+                    } else {
+                        SelectionCapture::Selected(text)
+                    };
                 }
-                Some(_) => {}
-                None => std::thread::sleep(Duration::from_millis(2)),
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => return SelectionCapture::Failed("轮询 X11 选区事件失败".into()),
             }
         }
     }
-    None
+    if Instant::now() >= deadline {
+        SelectionCapture::TimedOut
+    } else {
+        SelectionCapture::Empty
+    }
 }
 
 pub struct LinuxX11SelectionListener {
@@ -552,7 +635,10 @@ mod tests {
     #[ignore = "requires the synthetic PRIMARY owner from verify_desktop.py"]
     fn reads_synthetic_primary_fixture() {
         let started = Instant::now();
-        assert_eq!(get_current_selection(), Some("Hello world".into()));
+        assert_eq!(
+            get_current_selection(),
+            SelectionCapture::Selected("Hello world".into())
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

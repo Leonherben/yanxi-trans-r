@@ -658,6 +658,7 @@ mod tests {
     use super::super::apply_hotkey_selection;
     use super::*;
     use crate::gui::state::GuiCommand;
+    use crate::selection::SelectionCapture;
 
     #[test]
     fn shortcut_translates_selection_then_hides_and_reopens_same_word() {
@@ -666,16 +667,16 @@ mod tests {
         let mut state = SharedPopupState::new(&config);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.tx_command = Some(tx);
-        apply_hotkey_selection(&mut state, Some(" Hello world "));
+        apply_hotkey_selection(&mut state, SelectionCapture::Selected(" Hello world ".into()));
         assert!(state.is_visible);
         assert_eq!(state.edit_text, "Hello world");
         assert!(
             matches!(rx.try_recv().unwrap(), GuiCommand::Translate { text, .. } if text == "Hello world")
         );
-        apply_hotkey_selection(&mut state, Some("Hello world"));
+        apply_hotkey_selection(&mut state, SelectionCapture::Selected("Hello world".into()));
         assert!(!state.is_visible);
         assert!(rx.try_recv().is_err());
-        apply_hotkey_selection(&mut state, Some("Hello world"));
+        apply_hotkey_selection(&mut state, SelectionCapture::Selected("Hello world".into()));
         assert!(state.is_visible);
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -689,11 +690,14 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.tx_command = Some(tx);
         state.is_visible = false;
-        apply_hotkey_selection(&mut state, None);
+        apply_hotkey_selection(&mut state, SelectionCapture::Empty);
         assert!(state.is_visible);
         assert!(state.edit_text.is_empty());
         assert!(rx.try_recv().is_err());
-        apply_hotkey_selection(&mut state, Some(&"中".repeat(crate::selection::MAX_SELECTION_CHARS + 1)));
+        apply_hotkey_selection(
+            &mut state,
+            SelectionCapture::Selected("中".repeat(crate::selection::MAX_SELECTION_CHARS + 1)),
+        );
         assert!(matches!(state.status, TranslationStatus::Error { .. }));
         assert!(rx.try_recv().is_err());
     }

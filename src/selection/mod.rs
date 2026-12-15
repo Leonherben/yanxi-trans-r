@@ -92,26 +92,111 @@ pub fn validate_selection_text(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionBlockReason {
+    /// Clipboard contains non-plain-text formats (rich text, images, files, custom data).
+    ClipboardNonPlainText,
+    /// Foreground window is a console/terminal where simulated Ctrl+C would send SIGINT.
+    ConsoleWindow,
+    /// Foreground window changed before simulated Ctrl+C could be sent.
+    FocusChanged,
+    /// `SendInput` rejected or partially injected events (e.g. elevated / UIPI window).
+    InjectDenied,
+    /// Modifier keys were held during fallback capture.
+    ModifiersHeld,
+    /// Capture was superseded by a newer hotkey or mouse/outside-click action.
+    Cancelled,
+}
+
+impl SelectionBlockReason {
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::ClipboardNonPlainText => {
+                "剪贴板含富文本、图片或文件，已跳过自动复制以避免覆盖，请手动复制后翻译"
+            }
+            Self::ConsoleWindow => "终端窗口已跳过自动 Ctrl+C，请手动复制后翻译",
+            Self::FocusChanged => "取词期间窗口焦点已切换，已取消自动复制，请重试",
+            Self::InjectDenied => {
+                "无法向当前窗口发送取词快捷键（可能为管理员权限窗口），请手动复制后翻译"
+            }
+            Self::ModifiersHeld => "快捷键修饰键未及时松开，已取消自动取词，请松开按键后重试",
+            Self::Cancelled => "取词已被新操作取消",
+        }
+    }
+}
+
+/// Structured result of an explicit or fallback selection capture attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionCapture {
+    Selected(String),
+    Empty,
+    Blocked(SelectionBlockReason),
+    TimedOut,
+    Failed(String),
+}
+
+impl SelectionCapture {
+    pub fn into_selected(self) -> Option<String> {
+        match self {
+            Self::Selected(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn user_notice(&self) -> Option<String> {
+        match self {
+            Self::Selected(_) | Self::Empty => None,
+            Self::Blocked(SelectionBlockReason::Cancelled) => None,
+            Self::Blocked(reason) => Some(reason.user_message().to_owned()),
+            Self::TimedOut => Some("等待取词响应超时，请松开修饰键重试或手动复制后翻译".into()),
+            Self::Failed(msg) => Some(msg.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionFetchResult {
     Text(String),
     Empty,
     MissingWaylandTool,
+    Blocked(SelectionBlockReason),
+    TimedOut,
+    Failed(String),
+}
+
+impl SelectionFetchResult {
+    pub fn from_capture(capture: SelectionCapture) -> Self {
+        match capture {
+            SelectionCapture::Selected(text) if !text.trim().is_empty() => Self::Text(text),
+            SelectionCapture::Selected(_) | SelectionCapture::Empty => Self::Empty,
+            SelectionCapture::Blocked(reason) => Self::Blocked(reason),
+            SelectionCapture::TimedOut => Self::TimedOut,
+            SelectionCapture::Failed(msg) => Self::Failed(msg),
+        }
+    }
 }
 
 /// 只读取当前平台选区；Linux 仅读 PRIMARY，Windows 优先 UIA 并在必要时安全回退剪贴板。
-pub fn get_current_selection() -> Option<String> {
+pub fn get_current_selection() -> SelectionCapture {
+    get_current_selection_with_cancel(&|| false)
+}
+
+/// 带取消检测的跨平台选区读取（用于在修饰键/剪贴板等待期间被更新的热键及时中断）。
+pub fn get_current_selection_with_cancel(
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> SelectionCapture {
     #[cfg(target_os = "linux")]
     {
-        linux_x11::get_current_selection()
+        linux_x11::get_current_selection_with_cancel(is_cancelled)
     }
     #[cfg(windows)]
     {
-        windows::get_current_selection()
+        windows::get_current_selection_with_cancel(is_cancelled)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        None
+        let _ = is_cancelled;
+        SelectionCapture::Empty
     }
 }
 
@@ -123,10 +208,7 @@ pub fn read_primary_selection() -> SelectionFetchResult {
     }
     #[cfg(windows)]
     {
-        match windows::get_current_selection() {
-            Some(text) if !text.trim().is_empty() => SelectionFetchResult::Text(text),
-            _ => SelectionFetchResult::Empty,
-        }
+        SelectionFetchResult::from_capture(windows::get_current_selection())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -246,5 +328,50 @@ mod tests {
         assert!(dedup.accept("同词", now));
         dedup.clear();
         assert!(dedup.accept("同词", now + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn selection_capture_notices_distinguish_empty_cancelled_and_errors() {
+        assert_eq!(SelectionCapture::Empty.user_notice(), None);
+        assert_eq!(
+            SelectionCapture::Selected("hello".into()).user_notice(),
+            None
+        );
+        assert_eq!(
+            SelectionCapture::Blocked(SelectionBlockReason::Cancelled).user_notice(),
+            None
+        );
+        for reason in [
+            SelectionBlockReason::ClipboardNonPlainText,
+            SelectionBlockReason::ConsoleWindow,
+            SelectionBlockReason::FocusChanged,
+            SelectionBlockReason::InjectDenied,
+            SelectionBlockReason::ModifiersHeld,
+        ] {
+            let notice = SelectionCapture::Blocked(reason)
+                .user_notice()
+                .expect("non-cancelled block reason should surface a notice");
+            assert!(!notice.trim().is_empty());
+        }
+        assert!(SelectionCapture::TimedOut.user_notice().is_some());
+        assert_eq!(
+            SelectionCapture::Failed("boom".into()).user_notice(),
+            Some("boom".into())
+        );
+
+        assert_eq!(
+            SelectionFetchResult::from_capture(SelectionCapture::Selected("   ".into())),
+            SelectionFetchResult::Empty
+        );
+        assert_eq!(
+            SelectionFetchResult::from_capture(SelectionCapture::Blocked(
+                SelectionBlockReason::InjectDenied
+            )),
+            SelectionFetchResult::Blocked(SelectionBlockReason::InjectDenied)
+        );
+        assert_eq!(
+            SelectionFetchResult::from_capture(SelectionCapture::TimedOut),
+            SelectionFetchResult::TimedOut
+        );
     }
 }

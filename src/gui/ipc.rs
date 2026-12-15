@@ -164,6 +164,30 @@ fn apply_fetch_to_locked_state(
                 message: WAYLAND_WL_PASTE_HINT.into(),
             };
         }
+        SelectionFetchResult::Blocked(reason) => {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
+            lock.status = TranslationStatus::Error {
+                original_text: String::new(),
+                message: reason.user_message().into(),
+            };
+        }
+        SelectionFetchResult::TimedOut => {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
+            lock.status = TranslationStatus::Error {
+                original_text: String::new(),
+                message: "等待取词响应超时，请松开修饰键重试或手动复制后翻译".into(),
+            };
+        }
+        SelectionFetchResult::Failed(message) => {
+            lock.current_hash_key = None;
+            lock.current_is_favorite = false;
+            lock.status = TranslationStatus::Error {
+                original_text: String::new(),
+                message,
+            };
+        }
         SelectionFetchResult::Empty => {
             lock.current_hash_key = None;
             lock.current_is_favorite = false;
