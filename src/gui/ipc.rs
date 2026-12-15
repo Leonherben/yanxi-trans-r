@@ -3,11 +3,10 @@ use std::sync::{Arc, Mutex};
 use crate::gui::platform;
 use crate::gui::show_or_toggle_from_tray;
 use crate::gui::state::{ActiveView, SharedPopupState, TranslationStatus};
-use crate::selection::{SelectionFetchResult, read_clipboard_text, read_primary_selection};
+use crate::selection::{
+    SelectionFetchResult, WAYLAND_WL_PASTE_HINT, read_clipboard_text, read_primary_selection,
+};
 use crate::single_instance::IpcCommand;
-
-const WAYLAND_WL_PASTE_HINT: &str =
-    "Wayland 会话下未找到 wl-paste，请安装 wl-clipboard 后重试（如 sudo apt install wl-clipboard）";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartupOptions {

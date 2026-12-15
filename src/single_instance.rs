@@ -77,12 +77,55 @@ pub(crate) fn read_framed_command<R: Read>(reader: &mut R) -> std::io::Result<Op
 #[cfg(unix)]
 mod platform {
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::os::fd::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use super::{IPC_READ_TIMEOUT, IPC_WRITE_TIMEOUT, IpcCommand, read_framed_command};
 
+    const LOCK_EX: std::ffi::c_int = 2;
+    const LOCK_NB: std::ffi::c_int = 4;
+    const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    fn try_flock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the duration of the call.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::WouldBlock => return Ok(false),
+                std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(err),
+            }
+        }
+    }
+
+    fn send_command_to_socket(
+        socket_path: &Path,
+        cmd: Option<IpcCommand>,
+    ) -> std::io::Result<bool> {
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
+            return Ok(false);
+        };
+        if let Some(cmd) = cmd {
+            stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
+            stream.write_all(cmd.as_wire())?;
+            stream.flush()?;
+        }
+        Ok(true)
+    }
+
     pub struct SingleInstance {
         socket_path: PathBuf,
+        _lock_file: Option<std::fs::File>,
+        owns_socket: bool,
         _listener: Option<std::os::unix::net::UnixListener>,
     }
 
@@ -116,29 +159,52 @@ mod platform {
                         .unwrap_or_else(|| PathBuf::from("/tmp"))
                         .join("yanxi")
                 });
+            Self::check_or_send_in_dir(&runtime_dir, app_name, cmd)
+        }
 
-            let _ = std::fs::create_dir_all(&runtime_dir);
+        pub(crate) fn check_or_send_in_dir(
+            runtime_dir: &Path,
+            app_name: &str,
+            cmd: Option<IpcCommand>,
+        ) -> Result<InstanceCheck, Box<dyn std::error::Error + Send + Sync>> {
+            let _ = std::fs::create_dir_all(runtime_dir);
             let socket_path = runtime_dir.join(format!("{app_name}.sock"));
+            let lock_path = runtime_dir.join(format!("{app_name}.lock"));
+            let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
 
-            // 1. 尝试连接已存在的 Socket
-            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket_path) {
-                if let Some(cmd) = cmd {
-                    stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
-                    stream.write_all(cmd.as_wire())?;
-                    stream.flush()?;
+            loop {
+                let lock_file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&lock_path)?;
+
+                if try_flock_exclusive(&lock_file)? {
+                    if send_command_to_socket(&socket_path, cmd)? {
+                        return Ok(InstanceCheck::AlreadyRunning);
+                    }
+                    let _ = std::fs::remove_file(&socket_path);
+                    let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+                    listener.set_nonblocking(true)?;
+
+                    return Ok(InstanceCheck::Primary(Self {
+                        socket_path,
+                        _lock_file: Some(lock_file),
+                        owns_socket: true,
+                        _listener: Some(listener),
+                    }));
                 }
-                return Ok(InstanceCheck::AlreadyRunning);
+
+                drop(lock_file);
+                if send_command_to_socket(&socket_path, cmd)? {
+                    return Ok(InstanceCheck::AlreadyRunning);
+                }
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for primary single-instance lock".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-
-            // 2. 若连接失败，可能残留了旧文件的死锁，清理后绑定
-            let _ = std::fs::remove_file(&socket_path);
-            let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
-            listener.set_nonblocking(true)?;
-
-            Ok(InstanceCheck::Primary(Self {
-                socket_path,
-                _listener: Some(listener),
-            }))
         }
 
         pub fn listen_activations<F>(&mut self, on_activate: F)
@@ -172,7 +238,9 @@ mod platform {
 
     impl Drop for SingleInstance {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.socket_path);
+            if self.owns_socket {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
         }
     }
 }
@@ -601,5 +669,48 @@ mod tests {
         let oversized = vec![b'A'; MAX_IPC_LINE_BYTES + 8];
         let mut oversized_reader = Cursor::new(oversized);
         assert!(read_framed_command(&mut oversized_reader).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_single_instance_serializes_concurrent_primary_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "yanxi-single-instance-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let dir_c = dir.clone();
+            let barrier_c = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                SingleInstance::check_or_send_in_dir(&dir_c, "yanxi-race", Some(IpcCommand::Toggle))
+                    .unwrap()
+            }));
+        }
+
+        let mut primaries = Vec::new();
+        let mut already_running = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                InstanceCheck::Primary(inst) => primaries.push(inst),
+                InstanceCheck::AlreadyRunning => already_running += 1,
+            }
+        }
+        assert_eq!(primaries.len(), 1);
+        assert_eq!(already_running, 5);
+        assert!(dir.join("yanxi-race.sock").exists());
+
+        drop(primaries);
+        assert!(!dir.join("yanxi-race.sock").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

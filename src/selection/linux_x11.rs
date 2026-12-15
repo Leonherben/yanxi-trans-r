@@ -104,6 +104,83 @@ fn connect_local_deadline(path: &str, deadline: Instant) -> Option<std::os::unix
     None
 }
 
+/// Bounded ICCCM `INCR` incremental selection receiver shared by hotkey capture and auto-selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IncrStep {
+    Pending,
+    Complete(Vec<u8>),
+    TooLong,
+}
+
+#[derive(Debug)]
+pub(crate) struct IncrReceiver {
+    buffer: Vec<u8>,
+    max_bytes: usize,
+    deadline: Instant,
+}
+
+impl IncrReceiver {
+    pub(crate) fn new(max_bytes: usize, deadline: Instant) -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_bytes,
+            deadline,
+        }
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    pub(crate) fn push_chunk(&mut self, bytes: &[u8], bytes_after: u32) -> IncrStep {
+        if bytes_after > 0 || self.buffer.len().saturating_add(bytes.len()) > self.max_bytes {
+            return IncrStep::TooLong;
+        }
+        if bytes.is_empty() {
+            return IncrStep::Complete(std::mem::take(&mut self.buffer));
+        }
+        self.buffer.extend_from_slice(bytes);
+        IncrStep::Pending
+    }
+}
+
+fn decode_selection_bytes(bytes: Vec<u8>, is_utf8: bool) -> Result<String, &'static str> {
+    if is_utf8 {
+        String::from_utf8(bytes).map_err(|_| "选区内容 UTF-8 解码失败")
+    } else {
+        Ok(bytes.into_iter().map(char::from).collect())
+    }
+}
+
+#[derive(Debug)]
+struct PendingSelectionRequest {
+    _generation: u64,
+    _owner: u32,
+    property: u32,
+    pos: (i32, i32),
+    incr: Option<IncrReceiver>,
+}
+
+fn should_accept_selection_notify(
+    pending: &PendingSelectionRequest,
+    notify: &xproto::SelectionNotifyEvent,
+    expected_requestor: u32,
+    expected_selection: u32,
+    expected_target: u32,
+) -> bool {
+    if notify.requestor != expected_requestor
+        || notify.selection != expected_selection
+        || notify.target != expected_target
+    {
+        return false;
+    }
+    if notify.property == 0 {
+        pending.incr.is_none()
+    } else {
+        notify.property == pending.property
+    }
+}
+
 /// Direct PRIMARY conversion avoids arboard's unspecified blocking timeout.
 /// No helper threads, processes, or CLIPBOARD requests are created.
 pub fn get_current_selection() -> SelectionCapture {
@@ -188,6 +265,8 @@ pub fn get_current_selection_with_cancel(
     let Ok(window) = conn.generate_id() else {
         return SelectionCapture::Failed("创建 X11 选区辅助窗口失败".into());
     };
+    let mut win_aux = CreateWindowAux::new();
+    win_aux.event_mask = Some(EventMask::PROPERTY_CHANGE);
     if conn
         .create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
@@ -200,7 +279,7 @@ pub fn get_current_selection_with_cancel(
             0,
             WindowClass::INPUT_OUTPUT,
             0,
-            &CreateWindowAux::new(),
+            &win_aux,
         )
         .ok()
         .and_then(|cookie| cookie.check().ok())
@@ -243,6 +322,12 @@ pub fn get_current_selection_with_cancel(
     else {
         return SelectionCapture::Failed("获取 X11 选区属性原子失败".into());
     };
+    let incr_atom = conn
+        .intern_atom(false, b"INCR")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
     for target in [utf8, u32::from(AtomEnum::STRING)] {
         if is_cancelled() {
             return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
@@ -254,13 +339,16 @@ pub fn get_current_selection_with_cancel(
         {
             return SelectionCapture::Failed("请求 X11 选区转换失败".into());
         }
+        let mut active_incr: Option<IncrReceiver> = None;
+        let limit = (super::MAX_SELECTION_CHARS + 1) * 4;
         while Instant::now() < deadline {
             if is_cancelled() {
                 return SelectionCapture::Blocked(SelectionBlockReason::Cancelled);
             }
             match conn.poll_for_event() {
                 Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
-                    if event.requestor == window
+                    if active_incr.is_none()
+                        && event.requestor == window
                         && event.selection == primary
                         && event.target == target =>
                 {
@@ -268,8 +356,7 @@ pub fn get_current_selection_with_cancel(
                         break;
                     }
                     // Read enough to let the validator report >MAX_SELECTION_CHARS, never truncate
-                    // an oversized property into apparently valid input. INCR is unsupported.
-                    let limit = (super::MAX_SELECTION_CHARS + 1) * 4;
+                    // an oversized property into apparently valid input.
                     let Some(reply) = conn
                         .get_property(
                             true,
@@ -284,19 +371,21 @@ pub fn get_current_selection_with_cancel(
                     else {
                         return SelectionCapture::Failed("读取 X11 选区属性失败".into());
                     };
+                    if incr_atom != 0 && reply.type_ == incr_atom {
+                        // ICCCM INCR: get_property(delete=true) already deleted the property to
+                        // acknowledge and request the first chunk. Never decode the length integer.
+                        active_incr = Some(IncrReceiver::new(limit, deadline));
+                        continue;
+                    }
                     if reply.format != 8 || reply.type_ != target {
                         return SelectionCapture::Empty;
                     }
                     if reply.bytes_after > 0 {
                         return SelectionCapture::TooLong;
                     }
-                    let text = if target == utf8 {
-                        match String::from_utf8(reply.value) {
-                            Ok(s) => s,
-                            Err(_) => return SelectionCapture::Failed("选区内容 UTF-8 解码失败".into()),
-                        }
-                    } else {
-                        reply.value.into_iter().map(char::from).collect()
+                    let text = match decode_selection_bytes(reply.value, target == utf8) {
+                        Ok(s) => s,
+                        Err(msg) => return SelectionCapture::Failed(msg.into()),
                     };
                     if text.chars().count() > super::MAX_SELECTION_CHARS {
                         return SelectionCapture::TooLong;
@@ -306,6 +395,46 @@ pub fn get_current_selection_with_cancel(
                     } else {
                         SelectionCapture::Selected(text)
                     };
+                }
+                Ok(Some(x11rb::protocol::Event::PropertyNotify(ev)))
+                    if ev.window == window
+                        && ev.atom == property
+                        && ev.state == xproto::Property::NEW_VALUE =>
+                {
+                    if let Some(incr) = active_incr.as_mut() {
+                        let Some(reply) = conn
+                            .get_property(
+                                true,
+                                window,
+                                property,
+                                AtomEnum::ANY,
+                                0,
+                                limit.div_ceil(4) as u32,
+                            )
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                        else {
+                            return SelectionCapture::Failed("读取 X11 INCR 选区块失败".into());
+                        };
+                        match incr.push_chunk(&reply.value, reply.bytes_after) {
+                            IncrStep::Pending => {}
+                            IncrStep::TooLong => return SelectionCapture::TooLong,
+                            IncrStep::Complete(bytes) => {
+                                let text = match decode_selection_bytes(bytes, target == utf8) {
+                                    Ok(s) => s,
+                                    Err(msg) => return SelectionCapture::Failed(msg.into()),
+                                };
+                                if text.chars().count() > super::MAX_SELECTION_CHARS {
+                                    return SelectionCapture::TooLong;
+                                }
+                                return if text.trim().is_empty() {
+                                    SelectionCapture::Empty
+                                } else {
+                                    SelectionCapture::Selected(text)
+                                };
+                            }
+                        }
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => std::thread::sleep(Duration::from_millis(2)),
@@ -427,7 +556,22 @@ impl SelectionListener for LinuxX11SelectionListener {
                     .and_then(|c| c.reply().ok())
                     .map(|r| r.atom)
                     .unwrap_or(AtomEnum::STRING.into());
-                let yanxi_prop = conn
+                let incr_atom = conn
+                    .intern_atom(false, b"INCR")
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.atom)
+                    .unwrap_or(0);
+                let prop_slots: Vec<u32> = (0..8)
+                    .filter_map(|i| {
+                        let name = format!("YANXI_SELECTION_{i}");
+                        conn.intern_atom(false, name.as_bytes())
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .map(|r| r.atom)
+                    })
+                    .collect();
+                let fallback_prop = conn
                     .intern_atom(false, b"YANXI_SELECTION")
                     .ok()
                     .and_then(|c| c.reply().ok())
@@ -474,11 +618,24 @@ impl SelectionListener for LinuxX11SelectionListener {
                 let _ = conn.flush();
                 println!("[Yanxi X11] 🎯 X11 选区监听线程启动完成");
 
-                let mut pending_pos: Option<(i32, i32)> = None;
+                let mut pending: Option<PendingSelectionRequest> = None;
+                let mut request_gen: u64 = 0;
                 let mut dedup = SelectionDedup::default();
                 let mut last_button_press: Option<(u32, (i32, i32))> = None;
+                let max_bytes = (max_length.saturating_add(1)).saturating_mul(4);
 
                 while is_running.load(Ordering::SeqCst) {
+                    if pending
+                        .as_ref()
+                        .and_then(|req| req.incr.as_ref())
+                        .is_some_and(|incr| incr.is_expired(Instant::now()))
+                    {
+                        if let Some(req) = pending.take() {
+                            let _ = conn.delete_property(dummy_window, req.property);
+                            let _ = conn.flush();
+                        }
+                    }
+
                     let event = match conn.poll_for_event() {
                         Ok(Some(ev)) => ev,
                         Ok(None) => {
@@ -502,7 +659,10 @@ impl SelectionListener for LinuxX11SelectionListener {
                                         .map(|p| (p.root_x as i32, p.root_y as i32))
                                         .unwrap_or((0, 0));
                                     dedup.clear();
-                                    pending_pos = None;
+                                    if let Some(old) = pending.take() {
+                                        let _ = conn.delete_property(dummy_window, old.property);
+                                        let _ = conn.flush();
+                                    }
                                     let _ = tx.send(SelectionEvent::Cleared { pos });
                                 } else {
                                     // 用户划词产生了新的选区
@@ -539,14 +699,30 @@ impl SelectionListener for LinuxX11SelectionListener {
                                         .map(|p| (p.root_x as i32, p.root_y as i32))
                                         .unwrap_or((0, 0));
 
-                                    pending_pos = Some(pos);
+                                    request_gen = request_gen.wrapping_add(1);
+                                    let prop = if prop_slots.is_empty() {
+                                        fallback_prop
+                                    } else {
+                                        prop_slots[(request_gen as usize) % prop_slots.len()]
+                                    };
+                                    if let Some(old) = pending.take() {
+                                        let _ = conn.delete_property(dummy_window, old.property);
+                                    }
+                                    let _ = conn.delete_property(dummy_window, prop);
+                                    pending = Some(PendingSelectionRequest {
+                                        _generation: request_gen,
+                                        _owner: notify.owner,
+                                        property: prop,
+                                        pos,
+                                        incr: None,
+                                    });
 
                                     // 请求转换选区数据至 UTF8_STRING
                                     let _ = conn.convert_selection(
                                         dummy_window,
                                         primary_atom,
                                         utf8_atom,
-                                        yanxi_prop,
+                                        prop,
                                         x11rb::CURRENT_TIME,
                                     );
                                     let _ = conn.flush();
@@ -554,37 +730,114 @@ impl SelectionListener for LinuxX11SelectionListener {
                             }
                         }
                         x11rb::protocol::Event::SelectionNotify(notify) => {
-                            if notify.requestor == dummy_window
-                                && notify.selection == primary_atom
-                                && pending_pos.is_some()
+                            let matches = pending.as_ref().is_some_and(|req| {
+                                should_accept_selection_notify(
+                                    req,
+                                    &notify,
+                                    dummy_window,
+                                    primary_atom,
+                                    utf8_atom,
+                                )
+                            });
+                            if matches {
+                                if notify.property == 0 {
+                                    pending = None;
+                                } else if let Some(reply) = conn
+                                    .get_property(
+                                        true, // 读取后自动清理 property
+                                        dummy_window,
+                                        notify.property,
+                                        AtomEnum::ANY,
+                                        0,
+                                        max_bytes.div_ceil(4) as u32,
+                                    )
+                                    .ok()
+                                    .and_then(|c| c.reply().ok())
+                                {
+                                    if incr_atom != 0 && reply.type_ == incr_atom {
+                                        if let Some(req) = pending.as_mut() {
+                                            req.incr = Some(IncrReceiver::new(
+                                                max_bytes,
+                                                Instant::now() + Duration::from_millis(1500),
+                                            ));
+                                        }
+                                    } else {
+                                        let pos = pending.take().map(|r| r.pos).unwrap_or((0, 0));
+                                        if reply.bytes_after == 0
+                                            && reply.format == 8
+                                            && reply.type_ == utf8_atom
+                                        {
+                                            let text = String::from_utf8_lossy(&reply.value);
+                                            if let Some(clean) = sanitize_selection_text(
+                                                &text,
+                                                min_length,
+                                                max_length,
+                                            ) {
+                                                if dedup.accept(&clean, Instant::now()) {
+                                                    let _ = tx.send(SelectionEvent::Selected {
+                                                        text: clean,
+                                                        pos,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    pending = None;
+                                }
+                            }
+                        }
+                        x11rb::protocol::Event::PropertyNotify(ev) => {
+                            if ev.window == dummy_window && ev.state == xproto::Property::NEW_VALUE
                             {
-                                let mut text = String::new();
-
-                                if notify.property != 0 {
+                                let matches_incr = pending.as_ref().is_some_and(|req| {
+                                    req.property == ev.atom && req.incr.is_some()
+                                });
+                                if matches_incr {
+                                    let prop = ev.atom;
                                     if let Some(reply) = conn
                                         .get_property(
-                                            true, // 读取后自动清理 property
+                                            true,
                                             dummy_window,
-                                            notify.property,
+                                            prop,
                                             AtomEnum::ANY,
                                             0,
-                                            1024 * 1024 / 4,
+                                            max_bytes.div_ceil(4) as u32,
                                         )
                                         .ok()
                                         .and_then(|c| c.reply().ok())
                                     {
-                                        text = String::from_utf8_lossy(&reply.value).to_string();
-                                    }
-                                }
-
-                                let pos = pending_pos.take().unwrap_or((0, 0));
-
-                                if let Some(clean) =
-                                    sanitize_selection_text(&text, min_length, max_length)
-                                {
-                                    if dedup.accept(&clean, Instant::now()) {
-                                        let _ =
-                                            tx.send(SelectionEvent::Selected { text: clean, pos });
+                                        let step = pending
+                                            .as_mut()
+                                            .and_then(|req| req.incr.as_mut())
+                                            .map(|incr| {
+                                                incr.push_chunk(&reply.value, reply.bytes_after)
+                                            });
+                                        match step {
+                                            Some(IncrStep::Pending) => {}
+                                            Some(IncrStep::TooLong) | None => {
+                                                pending = None;
+                                            }
+                                            Some(IncrStep::Complete(bytes)) => {
+                                                let pos =
+                                                    pending.take().map(|r| r.pos).unwrap_or((0, 0));
+                                                let text = String::from_utf8_lossy(&bytes);
+                                                if let Some(clean) = sanitize_selection_text(
+                                                    &text,
+                                                    min_length,
+                                                    max_length,
+                                                ) {
+                                                    if dedup.accept(&clean, Instant::now()) {
+                                                        let _ = tx.send(SelectionEvent::Selected {
+                                                            text: clean,
+                                                            pos,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        pending = None;
                                     }
                                 }
                             }
@@ -639,6 +892,55 @@ impl SelectionListener for LinuxX11SelectionListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incr_receiver_assembles_chunks_and_terminates_on_zero_length() {
+        let mut incr = IncrReceiver::new(64, Instant::now() + Duration::from_secs(5));
+        assert_eq!(incr.push_chunk(b"Hello, ", 0), IncrStep::Pending);
+        assert_eq!(incr.push_chunk("世界!".as_bytes(), 0), IncrStep::Pending);
+        let assembled = match incr.push_chunk(&[], 0) {
+            IncrStep::Complete(bytes) => bytes,
+            other => panic!("expected Complete, got {other:?}"),
+        };
+        assert_eq!(decode_selection_bytes(assembled, true).unwrap(), "Hello, 世界!");
+    }
+
+    #[test]
+    fn incr_receiver_enforces_byte_limit_and_bytes_after() {
+        let mut incr = IncrReceiver::new(8, Instant::now() + Duration::from_secs(5));
+        assert_eq!(incr.push_chunk(b"12345", 0), IncrStep::Pending);
+        assert_eq!(incr.push_chunk(b"6789", 0), IncrStep::TooLong);
+
+        let mut incr2 = IncrReceiver::new(64, Instant::now() + Duration::from_secs(5));
+        assert_eq!(incr2.push_chunk(b"1234", 4), IncrStep::TooLong);
+    }
+
+    #[test]
+    fn selection_notify_rejects_stale_property_slot_mismatch() {
+        let pending = PendingSelectionRequest {
+            _generation: 2,
+            _owner: 200,
+            property: 902,
+            pos: (300, 400),
+            incr: None,
+        };
+        let stale_notify = xproto::SelectionNotifyEvent {
+            response_type: xproto::SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: 0,
+            requestor: 10,
+            selection: 1,
+            target: 2,
+            property: 901,
+        };
+        assert!(!should_accept_selection_notify(&pending, &stale_notify, 10, 1, 2));
+
+        let current_notify = xproto::SelectionNotifyEvent {
+            property: 902,
+            ..stale_notify
+        };
+        assert!(should_accept_selection_notify(&pending, &current_notify, 10, 1, 2));
+    }
 
     #[test]
     #[ignore = "requires the synthetic PRIMARY owner from verify_desktop.py"]

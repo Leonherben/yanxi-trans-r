@@ -139,7 +139,9 @@ pub fn run_gui_with_options(
                 }
                 let is_cancelled =
                     || hotkey_gen_worker.load(Ordering::Acquire) != trigger.generation;
-                let selection = crate::selection::get_current_selection_with_cancel(&is_cancelled);
+                let selection =
+                    crate::selection::read_primary_selection_with_cancel(&is_cancelled)
+                        .into_capture();
                 if !should_apply_hotkey_capture(
                     trigger.generation,
                     hotkey_gen_worker.load(Ordering::Acquire),
@@ -297,10 +299,23 @@ pub fn run_gui_with_options(
         viewport = viewport.with_icon(icon);
     }
 
+    #[cfg(target_os = "linux")]
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> =
+        if should_prefer_x11_backend(std::env::var_os("DISPLAY").as_deref()) {
+            Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11();
+            }))
+        } else {
+            None
+        };
+
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         persist_window: false,
         viewport,
+        #[cfg(target_os = "linux")]
+        event_loop_builder,
         ..Default::default()
     };
 
@@ -320,10 +335,10 @@ pub fn run_gui_with_options(
                 &mut init_dark,
             );
             fonts::configure_cjk_fonts(&cc.egui_ctx);
-            // Use our own native handle: matching windows by title can bind to a
-            // different yanxi window when several instances are visible.
+            // Obtain our own native X11 window handle directly from winit/raw-window-handle;
+            // on native Wayland (no DISPLAY), skip X11 handle binding without root-tree polling.
             #[cfg(target_os = "linux")]
-            if let Some(win) = platform::x11_window::find_own_popup_window(std::process::id()) {
+            if let Some(win) = x11_window_from_cc(cc) {
                 platform::x11_window::apply_popup_window_role(win, initial_pinned);
                 if let Some(pos) = start_pos {
                     platform::x11_window::move_resize_x11(
@@ -542,6 +557,22 @@ pub(super) fn show_or_toggle_from_tray(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn should_prefer_x11_backend(display: Option<&std::ffi::OsStr>) -> bool {
+    display.is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_from_cc(cc: &eframe::CreationContext<'_>) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok(),
+        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+        _ => None,
+    }
+}
+
 fn should_apply_hotkey_capture(
     trigger_gen: u64,
     latest_gen: u64,
@@ -602,5 +633,14 @@ mod tests {
             3,
             &SelectionCapture::Blocked(SelectionBlockReason::Cancelled)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_backend_preferred_whenever_display_is_non_empty() {
+        use std::ffi::OsStr;
+        assert!(should_prefer_x11_backend(Some(OsStr::new(":0"))));
+        assert!(!should_prefer_x11_backend(Some(OsStr::new(""))));
+        assert!(!should_prefer_x11_backend(None));
     }
 }

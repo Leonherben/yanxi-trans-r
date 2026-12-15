@@ -287,6 +287,9 @@ pub enum SelectionFetchResult {
     Failed(String),
 }
 
+pub(crate) const WAYLAND_WL_PASTE_HINT: &str =
+    "Wayland 会话下未找到 wl-paste，请安装 wl-clipboard 后重试（如 sudo apt install wl-clipboard）";
+
 impl SelectionFetchResult {
     pub fn from_capture(capture: SelectionCapture) -> Self {
         match capture {
@@ -296,6 +299,18 @@ impl SelectionFetchResult {
             SelectionCapture::Blocked(reason) => Self::Blocked(reason),
             SelectionCapture::TimedOut => Self::TimedOut,
             SelectionCapture::Failed(msg) => Self::Failed(msg),
+        }
+    }
+
+    pub fn into_capture(self) -> SelectionCapture {
+        match self {
+            Self::Text(text) if !text.trim().is_empty() => SelectionCapture::Selected(text),
+            Self::Text(_) | Self::Empty => SelectionCapture::Empty,
+            Self::TooLong => SelectionCapture::TooLong,
+            Self::MissingWaylandTool => SelectionCapture::Failed(WAYLAND_WL_PASTE_HINT.into()),
+            Self::Blocked(reason) => SelectionCapture::Blocked(reason),
+            Self::TimedOut => SelectionCapture::TimedOut,
+            Self::Failed(msg) => SelectionCapture::Failed(msg),
         }
     }
 }
@@ -326,16 +341,24 @@ pub fn get_current_selection_with_cancel(
 
 /// 跨平台选区读取（Linux 在 Wayland 会话下当 X11 PRIMARY 为空时回退 wl-paste --primary）。
 pub fn read_primary_selection() -> SelectionFetchResult {
+    read_primary_selection_with_cancel(&|| false)
+}
+
+/// 带取消检测的跨平台选区读取（热键与冷启动/IPC 共用，保留 Wayland `wl-paste --primary` 回退）。
+pub fn read_primary_selection_with_cancel(
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> SelectionFetchResult {
     #[cfg(target_os = "linux")]
     {
-        wayland::read_primary_selection()
+        wayland::read_primary_selection_with_cancel(is_cancelled)
     }
     #[cfg(windows)]
     {
-        SelectionFetchResult::from_capture(windows::get_current_selection())
+        SelectionFetchResult::from_capture(windows::get_current_selection_with_cancel(is_cancelled))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        let _ = is_cancelled;
         SelectionFetchResult::Empty
     }
 }

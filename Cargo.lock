@@ -4344,6 +4344,7 @@ dependencies = [
  "skrifa",
  "tokio",
  "windows",
+ "winit",
  "winresource",
  "x11rb 0.14.0",
 ]

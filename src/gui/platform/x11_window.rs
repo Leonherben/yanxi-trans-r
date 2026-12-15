@@ -196,49 +196,6 @@ pub(crate) fn prepare_hotkey_follow_x11(
     (x11_move, lock.x11_window)
 }
 
-/// Find our own popup window by the process id the toolkit publishes.
-/// Matching the title alone can select another running translation window.
-pub(crate) fn find_own_popup_window(pid: u32) -> Option<u32> {
-    let (conn, screen_num) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots[screen_num].root;
-    let pid_atom = conn
-        .intern_atom(false, b"_NET_WM_PID")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let name_atom = conn
-        .intern_atom(false, b"_NET_WM_NAME")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let tree = conn.query_tree(root).ok()?.reply().ok()?;
-        for win in tree.children {
-            let name = conn
-                .get_property(false, win, name_atom, AtomEnum::ANY, 0, 128)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
-                .unwrap_or_default();
-            if !name.contains("yanxi-popup") {
-                continue;
-            }
-            let owner = conn
-                .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
-            if owner == Some(pid) {
-                return Some(win);
-            }
-        }
-    }
-    None
-}
-
 /// Mark the window as a non-taskbar popup and sync always-on-top state.
 pub(crate) fn apply_popup_window_role(win: u32, always_on_top: bool) {
     let Ok((conn, screen_num)) = x11rb::connect(None) else {

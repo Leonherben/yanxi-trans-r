@@ -2,7 +2,7 @@ use std::io::{ErrorKind, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{SelectionCapture, SelectionFetchResult};
+use super::{SelectionBlockReason, SelectionCapture, SelectionFetchResult};
 
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -40,6 +40,19 @@ pub(crate) fn run_command_with_limit(
     timeout: Duration,
     max_bytes: usize,
 ) -> SelectionFetchResult {
+    run_command_with_limit_with_cancel(program, args, timeout, max_bytes, &|| false)
+}
+
+pub(crate) fn run_command_with_limit_with_cancel(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> SelectionFetchResult {
+    if is_cancelled() {
+        return SelectionFetchResult::Blocked(SelectionBlockReason::Cancelled);
+    }
     let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -64,7 +77,14 @@ pub(crate) fn run_command_with_limit(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut cancelled = false;
     let exited_ok = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            cancelled = true;
+            break false;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
@@ -83,6 +103,9 @@ pub(crate) fn run_command_with_limit(
         }
     };
 
+    if cancelled {
+        return SelectionFetchResult::Blocked(SelectionBlockReason::Cancelled);
+    }
     if !exited_ok {
         // Return immediately without waiting on the pipe reader thread in case a grandchild still holds stdout open.
         return SelectionFetchResult::Empty;
@@ -101,19 +124,30 @@ pub(crate) fn run_command_with_limit(
     }
 }
 
-pub fn read_primary_selection() -> SelectionFetchResult {
-    let x11 = super::linux_x11::get_current_selection();
-    if let SelectionCapture::Selected(text) = x11 {
-        return SelectionFetchResult::Text(text);
+pub fn read_primary_selection_with_cancel(
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> SelectionFetchResult {
+    if is_cancelled() {
+        return SelectionFetchResult::Blocked(SelectionBlockReason::Cancelled);
+    }
+    let x11 = super::linux_x11::get_current_selection_with_cancel(is_cancelled);
+    match x11 {
+        SelectionCapture::Selected(text) => return SelectionFetchResult::Text(text),
+        SelectionCapture::TooLong => return SelectionFetchResult::TooLong,
+        SelectionCapture::Blocked(SelectionBlockReason::Cancelled) => {
+            return SelectionFetchResult::Blocked(SelectionBlockReason::Cancelled);
+        }
+        _ => {}
     }
     if !has_wayland_display() {
         return SelectionFetchResult::from_capture(x11);
     }
-    run_command_with_limit(
+    run_command_with_limit_with_cancel(
         "wl-paste",
         &["--primary", "--no-newline"],
         PASTE_TIMEOUT,
         max_paste_bytes(),
+        is_cancelled,
     )
 }
 
@@ -177,12 +211,35 @@ mod tests {
 
     #[test]
     fn bounded_command_reads_stdout_and_enforces_limit() {
-        let res = run_command_with_limit(
+        let ok = run_command_with_limit(
+            "sh",
+            &["-c", "printf 'hello'"],
+            Duration::from_millis(300),
+            5,
+        );
+        assert_eq!(ok, SelectionFetchResult::Text("hello".into()));
+
+        let too_long = run_command_with_limit(
             "sh",
             &["-c", "printf 'hello world'"],
             Duration::from_millis(300),
             5,
         );
-        assert_eq!(res, SelectionFetchResult::Text("hello".into()));
+        assert_eq!(too_long, SelectionFetchResult::TooLong);
+    }
+
+    #[test]
+    fn bounded_command_honors_cancellation() {
+        let res = run_command_with_limit_with_cancel(
+            "sh",
+            &["-c", "exec sleep 2"],
+            Duration::from_millis(500),
+            1024,
+            &|| true,
+        );
+        assert_eq!(
+            res,
+            SelectionFetchResult::Blocked(SelectionBlockReason::Cancelled)
+        );
     }
 }
