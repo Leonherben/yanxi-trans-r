@@ -13,8 +13,8 @@ use x11rb::rust_connection::{DefaultStream, PollMode, Stream};
 use x11rb::utils::RawFdContainer;
 
 use super::{
-    SelectionBlockReason, SelectionCapture, SelectionDedup, SelectionEvent, SelectionListener,
-    sanitize_selection_text,
+    AutoSelectionGate, SelectionBlockReason, SelectionCapture, SelectionDedup, SelectionEvent,
+    SelectionListener, sanitize_selection_text,
 };
 
 /// x11rb's default poll can wait indefinitely. This stream bounds handshake,
@@ -270,7 +270,7 @@ pub fn get_current_selection_with_cancel(
                     // Read enough to let the validator report >MAX_SELECTION_CHARS, never truncate
                     // an oversized property into apparently valid input. INCR is unsupported.
                     let limit = (super::MAX_SELECTION_CHARS + 1) * 4;
-                    let Ok(reply) = conn
+                    let Some(reply) = conn
                         .get_property(
                             true,
                             window,
@@ -279,7 +279,8 @@ pub fn get_current_selection_with_cancel(
                             0,
                             limit.div_ceil(4) as u32,
                         )
-                        .and_then(|c| c.reply())
+                        .ok()
+                        .and_then(|c| c.reply().ok())
                     else {
                         return SelectionCapture::Failed("读取 X11 选区属性失败".into());
                     };
@@ -322,15 +323,22 @@ pub struct LinuxX11SelectionListener {
     debounce_ms: u64,
     min_length: usize,
     max_length: usize,
+    _auto_selection_gate: Arc<AutoSelectionGate>,
     is_running: Arc<AtomicBool>,
 }
 
 impl LinuxX11SelectionListener {
-    pub fn new(debounce_ms: u64, min_length: usize, max_length: usize) -> Self {
+    pub fn new(
+        debounce_ms: u64,
+        min_length: usize,
+        max_length: usize,
+        auto_selection_gate: Arc<AutoSelectionGate>,
+    ) -> Self {
         Self {
             debounce_ms,
             min_length,
             max_length,
+            _auto_selection_gate: auto_selection_gate,
             is_running: Arc::new(AtomicBool::new(false)),
         }
     }

@@ -108,9 +108,7 @@ pub(super) fn apply_cold_start_options(
 ) {
     let now = std::time::Instant::now();
     if options.start_hidden_override == Some(true) && options.initial_ipc_command.is_none() {
-        lock.is_visible = false;
-        lock.last_shown_at = None;
-        lock.pending_win32_show = None;
+        lock.set_hidden_initial();
     }
 
     match options.initial_ipc_command {

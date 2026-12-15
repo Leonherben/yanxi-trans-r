@@ -12,9 +12,123 @@ pub mod windows;
 #[cfg(windows)]
 pub use windows::WindowsSelectionListener;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::config::SelectionMode;
+
 const REPEAT_WINDOW: Duration = Duration::from_millis(500);
+const RECENT_DISMISS_GRACE_MS: u64 = 700;
+
+/// Monotonic generation counter used to invalidate in-flight auto-selection
+/// captures whenever mouse-down, outside-click, new selection, or hotkey occurs.
+#[derive(Debug, Default)]
+pub struct CaptureGeneration(AtomicU64);
+
+impl CaptureGeneration {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn advance(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub fn is_current(&self, expected: u64) -> bool {
+        self.0.load(Ordering::Acquire) == expected
+    }
+}
+
+/// Invalidate any in-flight mouse auto-selection capture (called on explicit
+/// hotkey triggers so stale captures cannot race with hotkey actions).
+pub fn invalidate_auto_selection_captures() {
+    #[cfg(windows)]
+    windows::invalidate_auto_selection_captures();
+}
+
+/// Lock-free gate queried by selection listeners BEFORE running UIA or
+/// simulated Ctrl+C fallback. Outside-click detection stays independent.
+#[derive(Debug)]
+pub struct AutoSelectionGate {
+    mode: AtomicU8,
+    visible: AtomicBool,
+    pinned: AtomicBool,
+    recent_dismiss_until_ms: AtomicU64,
+    epoch: Instant,
+}
+
+impl AutoSelectionGate {
+    pub fn new(mode: SelectionMode, visible: bool, pinned: bool) -> Self {
+        Self {
+            mode: AtomicU8::new(Self::encode_mode(mode)),
+            visible: AtomicBool::new(visible),
+            pinned: AtomicBool::new(pinned),
+            recent_dismiss_until_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn encode_mode(mode: SelectionMode) -> u8 {
+        match mode {
+            SelectionMode::Manual => 0,
+            SelectionMode::Companion => 1,
+            SelectionMode::Automatic => 2,
+        }
+    }
+
+    pub fn mode(&self) -> SelectionMode {
+        match self.mode.load(Ordering::Acquire) {
+            0 => SelectionMode::Manual,
+            2 => SelectionMode::Automatic,
+            _ => SelectionMode::Companion,
+        }
+    }
+
+    pub fn set_mode(&self, mode: SelectionMode) {
+        self.mode.store(Self::encode_mode(mode), Ordering::Release);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Release);
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        self.pinned.store(pinned, Ordering::Release);
+    }
+
+    pub fn mark_outside_dismiss(&self, now: Instant) {
+        let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
+        let until = now_ms.saturating_add(RECENT_DISMISS_GRACE_MS).max(1);
+        self.recent_dismiss_until_ms.store(until, Ordering::Release);
+    }
+
+    pub fn clear_recent_dismiss(&self) {
+        self.recent_dismiss_until_ms.store(0, Ordering::Release);
+    }
+
+    pub fn should_capture_auto_selection(&self, now: Instant) -> bool {
+        match self.mode() {
+            SelectionMode::Manual => false,
+            SelectionMode::Automatic => true,
+            SelectionMode::Companion => {
+                if self.visible.load(Ordering::Acquire) || self.pinned.load(Ordering::Acquire) {
+                    return true;
+                }
+                let until = self.recent_dismiss_until_ms.load(Ordering::Acquire);
+                if until == 0 {
+                    return false;
+                }
+                let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
+                now_ms < until
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SelectionDedup {
@@ -255,6 +369,7 @@ pub fn create_selection_listener(
     debounce_ms: u64,
     min_length: usize,
     max_length: usize,
+    auto_selection_gate: Arc<AutoSelectionGate>,
 ) -> Box<dyn SelectionListener> {
     #[cfg(target_os = "linux")]
     {
@@ -262,6 +377,7 @@ pub fn create_selection_listener(
             debounce_ms,
             min_length,
             max_length,
+            auto_selection_gate,
         ))
     }
     #[cfg(windows)]
@@ -270,6 +386,7 @@ pub fn create_selection_listener(
             debounce_ms,
             min_length,
             max_length,
+            auto_selection_gate,
         ))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -373,5 +490,54 @@ mod tests {
             SelectionFetchResult::from_capture(SelectionCapture::TimedOut),
             SelectionFetchResult::TimedOut
         );
+    }
+
+    #[test]
+    fn auto_selection_gate_enforces_mode_visibility_pin_and_dismiss_grace() {
+        let gate = AutoSelectionGate::new(SelectionMode::Manual, true, true);
+        let t0 = Instant::now();
+        // Manual mode never permits auto-selection, even when visible or pinned.
+        assert!(!gate.should_capture_auto_selection(t0));
+
+        // Automatic mode always permits auto-selection, even when hidden.
+        gate.set_mode(SelectionMode::Automatic);
+        gate.set_visible(false);
+        gate.set_pinned(false);
+        assert!(gate.should_capture_auto_selection(t0));
+
+        // Companion mode gates on visible, pinned, or recent outside-click dismiss.
+        gate.set_mode(SelectionMode::Companion);
+        assert!(!gate.should_capture_auto_selection(t0));
+        gate.set_visible(true);
+        assert!(gate.should_capture_auto_selection(t0));
+        gate.set_visible(false);
+        assert!(!gate.should_capture_auto_selection(t0));
+        gate.set_pinned(true);
+        assert!(gate.should_capture_auto_selection(t0));
+        gate.set_pinned(false);
+        assert!(!gate.should_capture_auto_selection(t0));
+
+        // Recent outside-click dismissal keeps Companion active during grace window.
+        gate.mark_outside_dismiss(t0);
+        assert!(gate.should_capture_auto_selection(t0 + Duration::from_millis(699)));
+        assert!(!gate.should_capture_auto_selection(t0 + Duration::from_millis(700)));
+
+        // Explicit hide clears recent dismiss immediately.
+        gate.mark_outside_dismiss(t0);
+        gate.clear_recent_dismiss();
+        assert!(!gate.should_capture_auto_selection(t0 + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn capture_generation_invalidates_stale_captures_monotonically() {
+        let capture_gen = CaptureGeneration::new();
+        assert_eq!(capture_gen.current(), 0);
+        let first = capture_gen.advance();
+        assert_eq!(first, 1);
+        assert!(capture_gen.is_current(first));
+        let second = capture_gen.advance();
+        assert_eq!(second, 2);
+        assert!(!capture_gen.is_current(first));
+        assert!(capture_gen.is_current(second));
     }
 }

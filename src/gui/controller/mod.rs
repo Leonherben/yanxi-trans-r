@@ -6,14 +6,24 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::cache::SQLiteCache;
 use crate::config::{AppConfig, SelectionMode};
 use crate::gui::platform;
-use crate::gui::state::{ActiveView, GuiCommand, SharedPopupState, TranslationStatus};
+use crate::gui::state::{
+    ActiveView, GuiCommand, SharedPopupState, ShowOrigin, TranslationStatus,
+};
 use crate::models::TranslationRequest;
 use crate::selection::{SelectionBlockReason, SelectionCapture, SelectionEvent};
 
 use translation::{TranslationJob, TranslationRouter, spawn_translation_task};
 
+#[cfg(test)]
 pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, capture: SelectionCapture) {
-    let now = std::time::Instant::now();
+    apply_hotkey_selection_at(state, capture, std::time::Instant::now());
+}
+
+pub(crate) fn apply_hotkey_selection_at(
+    state: &mut SharedPopupState,
+    capture: SelectionCapture,
+    now: std::time::Instant,
+) {
     match capture {
         SelectionCapture::Selected(text) => match crate::selection::validate_selection_text(&text) {
             Ok(clean)
@@ -21,16 +31,31 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, capture: Sele
                     && clean == state.edit_text
                     && state.active_view == ActiveView::Translator =>
             {
-                state.hide_explicit();
+                if state.is_recent_auto_show(&clean, now) {
+                    // User pressed the hotkey right after auto-selection already popped
+                    // the same text: confirm and keep visible instead of flashing away.
+                    state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
+                    state.record_hotkey_trigger(&clean, now);
+                    if matches!(
+                        state.status,
+                        TranslationStatus::Idle | TranslationStatus::Error { .. }
+                    ) {
+                        state.trigger_translate(&clean);
+                    }
+                } else {
+                    state.last_hotkey_hide = Some((clean, now));
+                    state.hide_explicit();
+                }
             }
             Ok(clean) => {
-                state.mark_shown(now);
+                state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
                 state.active_view = ActiveView::Translator;
                 state.edit_text = clean.clone();
+                state.record_hotkey_trigger(&clean, now);
                 state.trigger_translate(&clean);
             }
             Err(message) => {
-                state.mark_shown(now);
+                state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
                 state.active_view = ActiveView::Translator;
                 state.current_hash_key = None;
                 state.current_is_favorite = false;
@@ -43,9 +68,11 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, capture: Sele
         },
         SelectionCapture::Empty => {
             if state.is_visible {
+                let current = state.edit_text.clone();
+                state.last_hotkey_hide = Some((current, now));
                 state.hide_explicit();
             } else {
-                state.mark_shown(now);
+                state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
             }
         }
         SelectionCapture::Blocked(SelectionBlockReason::Cancelled) => {
@@ -55,7 +82,7 @@ pub(crate) fn apply_hotkey_selection(state: &mut SharedPopupState, capture: Sele
             let message = other
                 .user_notice()
                 .unwrap_or_else(|| "无法读取当前选区，请手动复制后翻译".into());
-            state.mark_shown(now);
+            state.mark_shown_with_origin(now, ShowOrigin::Hotkey);
             state.active_view = ActiveView::Translator;
             state.current_hash_key = None;
             state.current_is_favorite = false;
@@ -91,6 +118,7 @@ pub(crate) async fn handle_worker_events(
                             is_visible,
                             is_pinned,
                             last_outside_dismiss_at,
+                            skip_late_auto,
                             s_origin,
                             s_size,
                             x11_win,
@@ -106,6 +134,10 @@ pub(crate) async fn handle_worker_events(
                                 lock.is_visible,
                                 lock.is_pinned,
                                 lock.last_outside_dismiss_at,
+                                lock.should_skip_late_auto_selection(
+                                    &text,
+                                    std::time::Instant::now(),
+                                ),
                                 lock.screen_origin,
                                 lock.screen_size,
                                 lock.x11_window,
@@ -113,6 +145,10 @@ pub(crate) async fn handle_worker_events(
                                 lock.window_size,
                             )
                         };
+
+                        if skip_late_auto {
+                            continue;
+                        }
 
                         // 1. 取词模式策略拦截
                         if mode == SelectionMode::Manual {
@@ -143,35 +179,46 @@ pub(crate) async fn handle_worker_events(
                         );
                         println!("[Yanxi] 划词事件触发 @ ({}, {}): \"{}\"", pos.0, pos.1, text);
 
-                        let (provider_name, preset, source_lang, target_lang, ctx_to_wake) = {
+                        let maybe_dispatch = {
                             let mut lock = match state.lock() {
                                 Ok(l) => l,
                                 Err(_) => continue,
                             };
-                            lock.screen_origin = s_origin;
-                            lock.screen_size = s_size;
-                            lock.cursor_pos = pos;
-                            if !lock.is_pinned {
-                                lock.window_pos = Some(target_pos);
-                                lock.should_update_pos = true;
+                            let now = std::time::Instant::now();
+                            if lock.should_skip_late_auto_selection(&text, now) {
+                                None
+                            } else {
+                                lock.screen_origin = s_origin;
+                                lock.screen_size = s_size;
+                                lock.cursor_pos = pos;
+                                if !lock.is_pinned {
+                                    lock.window_pos = Some(target_pos);
+                                    lock.should_update_pos = true;
+                                }
+                                lock.pending_win32_show = Some(false);
+                                lock.mark_shown_with_origin(now, ShowOrigin::AutoSelection);
+                                lock.record_auto_show(&text, now);
+                                lock.edit_text = text.clone();
+                                lock.current_hash_key = None;
+                                lock.current_is_favorite = false;
+                                lock.fallback_notice = None;
+                                lock.status = TranslationStatus::Loading {
+                                    original_text: text.clone(),
+                                };
+                                let preset = lock.active_preset;
+                                Some((
+                                    lock.active_provider.clone(),
+                                    preset,
+                                    lock.source_lang.clone(),
+                                    lock.target_lang.clone(),
+                                    lock.ctx.clone(),
+                                ))
                             }
-                            lock.pending_win32_show = Some(false);
-                            lock.mark_shown(std::time::Instant::now());
-                            lock.edit_text = text.clone();
-                            lock.current_hash_key = None;
-                            lock.current_is_favorite = false;
-                            lock.fallback_notice = None;
-                            lock.status = TranslationStatus::Loading {
-                                original_text: text.clone(),
-                            };
-                            let preset = lock.active_preset;
-                            (
-                                lock.active_provider.clone(),
-                                preset,
-                                lock.source_lang.clone(),
-                                lock.target_lang.clone(),
-                                lock.ctx.clone(),
-                            )
+                        };
+                        let Some((provider_name, preset, source_lang, target_lang, ctx_to_wake)) =
+                            maybe_dispatch
+                        else {
+                            continue;
                         };
                         platform::apply_selection_popup_window(
                             x11_win,
@@ -316,10 +363,11 @@ pub(crate) async fn handle_worker_events(
                     }
                     GuiCommand::SaveConfig(new_cfg) => {
                         let _ = new_cfg.save();
-                        platform::update_tray_mode(
-                            tray_handle.as_ref(),
-                            new_cfg.selection.get_mode(),
-                        );
+                        let mode = new_cfg.selection.get_mode();
+                        if let Ok(mut lock) = state.lock() {
+                            lock.set_selection_mode(mode);
+                        }
+                        platform::update_tray_mode(tray_handle.as_ref(), mode);
                         config = new_cfg;
                         println!("[Yanxi] 💾 配置已成功保存至磁盘");
                     }
@@ -327,7 +375,7 @@ pub(crate) async fn handle_worker_events(
                         config.selection.set_mode(mode);
                         let _ = config.save();
                         if let Ok(mut lock) = state.lock() {
-                            lock.selection_mode = mode;
+                            lock.set_selection_mode(mode);
                             lock.request_repaint();
                         }
                         platform::update_tray_mode(tray_handle.as_ref(), mode);
@@ -519,5 +567,162 @@ fn reload_history_entries(
             }
         }
         lock.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::gui::state::AUTO_SHOW_HOTKEY_GRACE;
+
+    #[test]
+    fn hotkey_only_toggles_on_empty_and_displays_notice_on_capture_errors() {
+        let now = Instant::now();
+        let mut config = AppConfig::default();
+        config.ui.start_hidden = true;
+        let mut state = SharedPopupState::new(&config);
+
+        // Blocked capture while hidden -> opens popup with notice instead of empty state.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Blocked(SelectionBlockReason::ClipboardNonPlainText),
+            now,
+        );
+        assert!(state.is_visible);
+        assert!(matches!(
+            &state.status,
+            TranslationStatus::Error { message, .. } if message.contains("剪贴板")
+        ));
+
+        // TimedOut while already visible -> keeps popup open and updates notice (never hides).
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::TimedOut,
+            now + Duration::from_millis(50),
+        );
+        assert!(state.is_visible);
+        assert!(matches!(
+            &state.status,
+            TranslationStatus::Error { message, .. } if message.contains("超时")
+        ));
+
+        // Failed while visible -> keeps popup open with failure message.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Failed("读取失败".into()),
+            now + Duration::from_millis(100),
+        );
+        assert!(state.is_visible);
+        assert!(matches!(
+            &state.status,
+            TranslationStatus::Error { message, .. } if message == "读取失败"
+        ));
+
+        // Cancelled -> no-op, leaves visibility and status intact.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Blocked(SelectionBlockReason::Cancelled),
+            now + Duration::from_millis(120),
+        );
+        assert!(state.is_visible);
+
+        // Empty while visible -> toggles hidden.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Empty,
+            now + Duration::from_millis(150),
+        );
+        assert!(!state.is_visible);
+
+        // Empty while hidden -> toggles visible.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Empty,
+            now + Duration::from_millis(200),
+        );
+        assert!(state.is_visible);
+    }
+
+    #[test]
+    fn hotkey_after_recent_auto_show_confirms_then_second_press_hides() {
+        let t0 = Instant::now();
+        let mut state = SharedPopupState::new(&AppConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+
+        // Auto-selection shows "Hello" at t0.
+        state.mark_shown_with_origin(t0, ShowOrigin::AutoSelection);
+        state.record_auto_show("Hello", t0);
+        state.edit_text = "Hello".into();
+        state.status = TranslationStatus::Loading {
+            original_text: "Hello".into(),
+        };
+
+        // Immediate hotkey press within grace window keeps popup visible without restarting translation.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Selected("Hello".into()),
+            t0 + Duration::from_millis(300),
+        );
+        assert!(state.is_visible);
+        assert_eq!(state.last_show_origin, ShowOrigin::Hotkey);
+        assert!(rx.try_recv().is_err());
+
+        // Deliberate second hotkey press right after confirms toggle -> hides popup.
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Selected("Hello".into()),
+            t0 + Duration::from_millis(500),
+        );
+        assert!(!state.is_visible);
+    }
+
+    #[test]
+    fn hotkey_after_auto_show_grace_window_toggles_hidden() {
+        let t0 = Instant::now();
+        let mut state = SharedPopupState::new(&AppConfig::default());
+        state.mark_shown_with_origin(t0, ShowOrigin::AutoSelection);
+        state.record_auto_show("Hello", t0);
+        state.edit_text = "Hello".into();
+
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Selected("Hello".into()),
+            t0 + AUTO_SHOW_HOTKEY_GRACE,
+        );
+        assert!(!state.is_visible);
+    }
+
+    #[test]
+    fn late_auto_selection_skips_active_hotkey_translation_and_recent_hotkey_hide() {
+        let t0 = Instant::now();
+        let mut config = AppConfig::default();
+        config.ui.start_hidden = true;
+        let mut state = SharedPopupState::new(&config);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.tx_command = Some(tx);
+
+        // Hotkey triggers translation for "World".
+        apply_hotkey_selection_at(&mut state, SelectionCapture::Selected("World".into()), t0);
+        assert!(state.is_visible);
+        assert!(rx.try_recv().is_ok());
+
+        // Late auto-selection for the same text is skipped, while a new word is accepted.
+        assert!(state.should_skip_late_auto_selection("World", t0 + Duration::from_millis(200)));
+        assert!(!state.should_skip_late_auto_selection("Other", t0 + Duration::from_millis(200)));
+
+        // Hotkey hides the popup on "World".
+        apply_hotkey_selection_at(
+            &mut state,
+            SelectionCapture::Selected("World".into()),
+            t0 + Duration::from_millis(400),
+        );
+        assert!(!state.is_visible);
+        assert!(state.should_skip_late_auto_selection("World", t0 + Duration::from_millis(600)));
+        assert!(!state.should_skip_late_auto_selection("Other", t0 + Duration::from_millis(600)));
+        assert!(!state.should_skip_late_auto_selection("World", t0 + Duration::from_millis(1200)));
     }
 }

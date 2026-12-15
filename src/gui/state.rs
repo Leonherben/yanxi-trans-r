@@ -2,9 +2,23 @@ use crate::cache::HistoryEntry;
 use crate::config::{AppConfig, ProviderConfig, SelectionMode, ThemeMode};
 use crate::export::ExportFormat;
 use crate::models::{PromptPreset, TranslationResult};
+use crate::selection::AutoSelectionGate;
 use crate::tts::{Accent, TtsVoice};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+
+pub const AUTO_SHOW_HOTKEY_GRACE: Duration = Duration::from_millis(1000);
+pub const HOTKEY_AUTO_DEDUP_WINDOW: Duration = Duration::from_millis(1000);
+const HOTKEY_HIDE_AUTO_SUPPRESS_WINDOW: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowOrigin {
+    AutoSelection,
+    Hotkey,
+    #[default]
+    Other,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveView {
@@ -114,6 +128,7 @@ pub struct SharedPopupState {
     pub is_visible: bool,
     pub is_pinned: bool,
     pub selection_mode: SelectionMode,
+    pub auto_selection_gate: Arc<AutoSelectionGate>,
     pub status: TranslationStatus,
     pub cursor_pos: (i32, i32),
     pub window_pos: Option<(f32, f32)>,
@@ -156,6 +171,10 @@ pub struct SharedPopupState {
     pub screen_size: (f32, f32),
     pub request_seq: u64,
     pub last_shown_at: Option<Instant>,
+    pub last_show_origin: ShowOrigin,
+    pub last_auto_show: Option<(String, Instant)>,
+    pub last_hotkey_trigger: Option<(String, Instant)>,
+    pub last_hotkey_hide: Option<(String, Instant)>,
     pub last_outside_dismiss_at: Option<Instant>,
     pub outside_dismiss_seq: u64,
     pub is_popup_open_in_ui: bool,
@@ -193,10 +212,18 @@ impl SharedPopupState {
             (500.0, 320.0)
         };
 
+        let selection_mode = config.selection.get_mode();
+        let auto_selection_gate = Arc::new(AutoSelectionGate::new(
+            selection_mode,
+            is_visible,
+            config.ui.pinned,
+        ));
+
         Self {
             is_visible,
             is_pinned: config.ui.pinned,
-            selection_mode: config.selection.get_mode(),
+            selection_mode,
+            auto_selection_gate,
             status: TranslationStatus::Idle,
             cursor_pos: (0, 0),
             window_pos,
@@ -242,6 +269,10 @@ impl SharedPopupState {
             screen_size: (1920.0, 1080.0),
             request_seq: 0,
             last_shown_at: is_visible.then(Instant::now),
+            last_show_origin: ShowOrigin::Other,
+            last_auto_show: None,
+            last_hotkey_trigger: None,
+            last_hotkey_hide: None,
             last_outside_dismiss_at: None,
             outside_dismiss_seq: 0,
             is_popup_open_in_ui: false,
@@ -336,12 +367,28 @@ impl SharedPopupState {
         self.request_repaint();
     }
 
+    pub fn set_selection_mode(&mut self, mode: SelectionMode) {
+        self.selection_mode = mode;
+        self.auto_selection_gate.set_mode(mode);
+    }
+
+    pub fn set_hidden_initial(&mut self) {
+        self.is_visible = false;
+        self.last_shown_at = None;
+        self.last_auto_show = None;
+        self.pending_win32_show = None;
+        self.auto_selection_gate.set_visible(false);
+        self.auto_selection_gate.clear_recent_dismiss();
+    }
+
     pub fn toggle_pin(&mut self) {
         self.is_pinned = !self.is_pinned;
         // Discard any earlier automatic follow request. Manual movement remains available.
         self.should_update_pos = false;
         self.last_outside_dismiss_at = None;
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
+        self.auto_selection_gate.set_pinned(self.is_pinned);
+        self.auto_selection_gate.clear_recent_dismiss();
         println!(
             "[Yanxi] {}",
             if self.is_pinned {
@@ -354,18 +401,74 @@ impl SharedPopupState {
     }
 
     pub fn mark_shown(&mut self, now: Instant) {
+        self.mark_shown_with_origin(now, ShowOrigin::Other);
+    }
+
+    pub fn mark_shown_with_origin(&mut self, now: Instant, origin: ShowOrigin) {
         self.is_visible = true;
         self.last_shown_at = Some(now);
+        self.last_show_origin = origin;
+        if origin != ShowOrigin::AutoSelection {
+            self.last_auto_show = None;
+        }
         self.last_outside_dismiss_at = None;
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
+        self.auto_selection_gate.set_visible(true);
+        self.auto_selection_gate.clear_recent_dismiss();
+    }
+
+    pub fn record_auto_show(&mut self, text: &str, now: Instant) {
+        self.last_auto_show = Some((text.to_owned(), now));
+    }
+
+    pub fn record_hotkey_trigger(&mut self, text: &str, now: Instant) {
+        self.last_hotkey_trigger = Some((text.to_owned(), now));
+        self.last_auto_show = None;
+    }
+
+    pub fn is_recent_auto_show(&self, text: &str, now: Instant) -> bool {
+        self.last_show_origin == ShowOrigin::AutoSelection
+            && self.last_auto_show.as_ref().is_some_and(|(shown_text, at)| {
+                shown_text == text && now.saturating_duration_since(*at) < AUTO_SHOW_HOTKEY_GRACE
+            })
+    }
+
+    pub fn should_skip_late_auto_selection(&self, text: &str, now: Instant) -> bool {
+        if self.is_visible
+            && self.edit_text == text
+            && !matches!(
+                self.status,
+                TranslationStatus::Idle | TranslationStatus::Error { .. }
+            )
+            && self
+                .last_hotkey_trigger
+                .as_ref()
+                .is_some_and(|(hk_text, at)| {
+                    hk_text == text
+                        && now.saturating_duration_since(*at) < HOTKEY_AUTO_DEDUP_WINDOW
+                })
+        {
+            return true;
+        }
+        !self.is_visible
+            && self
+                .last_hotkey_hide
+                .as_ref()
+                .is_some_and(|(hidden_text, at)| {
+                    hidden_text == text
+                        && now.saturating_duration_since(*at) < HOTKEY_HIDE_AUTO_SUPPRESS_WINDOW
+                })
     }
 
     pub fn hide_explicit(&mut self) {
         self.is_visible = false;
         self.active_view = ActiveView::Translator;
         self.history.confirm_clear = false;
+        self.last_auto_show = None;
         self.last_outside_dismiss_at = None;
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
+        self.auto_selection_gate.set_visible(false);
+        self.auto_selection_gate.clear_recent_dismiss();
         self.request_repaint();
     }
 
@@ -373,8 +476,11 @@ impl SharedPopupState {
         self.is_visible = false;
         self.active_view = ActiveView::Translator;
         self.history.confirm_clear = false;
+        self.last_auto_show = None;
         self.last_outside_dismiss_at = Some(now);
         self.outside_dismiss_seq = self.outside_dismiss_seq.wrapping_add(1);
+        self.auto_selection_gate.set_visible(false);
+        self.auto_selection_gate.mark_outside_dismiss(now);
         self.request_repaint();
     }
 
@@ -834,5 +940,34 @@ mod tests {
             .expect("should schedule blank dismiss");
         assert!(state.complete_scheduled_outside_dismiss(seq2, now + Duration::from_millis(1250)));
         assert!(!state.is_visible);
+    }
+
+    #[test]
+    fn state_transitions_keep_auto_selection_gate_in_sync() {
+        let mut config = AppConfig::default();
+        config.selection.set_mode(SelectionMode::Companion);
+        config.ui.start_hidden = true;
+        let mut state = SharedPopupState::new(&config);
+        let gate = Arc::clone(&state.auto_selection_gate);
+        let now = Instant::now();
+
+        assert!(!gate.should_capture_auto_selection(now));
+
+        state.mark_shown(now);
+        assert!(gate.should_capture_auto_selection(now));
+
+        state.hide_explicit();
+        assert!(!gate.should_capture_auto_selection(now));
+
+        state.mark_shown(now);
+        state.dismiss_from_outside(now);
+        assert!(gate.should_capture_auto_selection(now + Duration::from_millis(100)));
+        assert!(!gate.should_capture_auto_selection(now + Duration::from_millis(800)));
+
+        state.set_selection_mode(SelectionMode::Automatic);
+        assert!(gate.should_capture_auto_selection(now + Duration::from_millis(800)));
+
+        state.set_selection_mode(SelectionMode::Manual);
+        assert!(!gate.should_capture_auto_selection(now + Duration::from_millis(800)));
     }
 }

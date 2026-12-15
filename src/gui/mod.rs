@@ -6,13 +6,17 @@ pub mod popup;
 pub mod state;
 mod views;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::SQLiteCache;
 use crate::config::AppConfig;
-use crate::selection::{SelectionEvent, create_selection_listener, start_global_hotkey_listener};
+use crate::selection::{
+    SelectionBlockReason, SelectionCapture, SelectionEvent, create_selection_listener,
+    start_global_hotkey_listener,
+};
 use crate::single_instance::{InstanceCheck, IpcCommand, SingleInstance};
-use controller::{apply_hotkey_selection, handle_worker_events};
+use controller::{apply_hotkey_selection_at, handle_worker_events};
 pub use ipc::{CliAction, StartupOptions, help_text, parse_cli_args};
 use ipc::{apply_cold_start_options, handle_ipc_command, prefetch_for_cold_start};
 use platform::ScreenMetrics;
@@ -80,17 +84,19 @@ pub fn run_gui_with_options(
     let (tx_sel, rx_sel) = tokio::sync::mpsc::unbounded_channel::<SelectionEvent>();
     let (tx_cmd, rx_cmd) = tokio::sync::mpsc::unbounded_channel::<GuiCommand>();
 
-    {
+    let auto_selection_gate = {
         let mut lock = state.lock().unwrap();
         lock.tx_command = Some(tx_cmd.clone());
         apply_cold_start_options(&mut lock, &options, cold_fetch);
-    }
+        Arc::clone(&lock.auto_selection_gate)
+    };
 
-    // 3. 启动划词监听器 (X11 XFixes)
+    // 3. 启动划词监听器 (X11 XFixes / Windows WH_MOUSE_LL)
     let listener = create_selection_listener(
         config.selection.debounce_ms,
         1,
         crate::selection::MAX_SELECTION_CHARS,
+        auto_selection_gate,
     );
     listener.start(tx_sel)?;
 
@@ -112,19 +118,47 @@ pub fn run_gui_with_options(
 
     // 6. 注册全局快捷键监听 (默认 Alt + Q，支持动态热重载)
     // Offload selection capture & state updates from the native hotkey loop so UIA/clipboard
-    // fallback never stalls WM_HOTKEY message delivery.
-    let (hk_tx, hk_rx) = std::sync::mpsc::sync_channel::<()>(2);
+    // fallback never stalls WM_HOTKEY message delivery. Use a monotonic generation counter
+    // so rapid hotkeys are never blindly dropped and stale captures abort promptly.
+    #[derive(Debug, Clone, Copy)]
+    struct HotkeyTrigger {
+        generation: u64,
+        triggered_at: std::time::Instant,
+    }
+
+    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<HotkeyTrigger>();
+    let hotkey_gen = Arc::new(AtomicU64::new(0));
+    let hotkey_gen_worker = Arc::clone(&hotkey_gen);
     let state_hotkey = Arc::clone(&state);
     let _ = std::thread::Builder::new()
         .name("yanxi-hotkey-worker".into())
         .spawn(move || {
-            while hk_rx.recv().is_ok() {
-                while hk_rx.try_recv().is_ok() {}
-                let selection = crate::selection::get_current_selection();
+            while let Ok(trigger) = hk_rx.recv() {
+                if hotkey_gen_worker.load(Ordering::Acquire) != trigger.generation {
+                    continue;
+                }
+                let is_cancelled =
+                    || hotkey_gen_worker.load(Ordering::Acquire) != trigger.generation;
+                let selection = crate::selection::get_current_selection_with_cancel(&is_cancelled);
+                if !should_apply_hotkey_capture(
+                    trigger.generation,
+                    hotkey_gen_worker.load(Ordering::Acquire),
+                    &selection,
+                ) {
+                    continue;
+                }
                 let cursor_ctx = platform::capture_hotkey_cursor_context();
+                if !should_apply_hotkey_capture(
+                    trigger.generation,
+                    hotkey_gen_worker.load(Ordering::Acquire),
+                    &selection,
+                ) {
+                    continue;
+                }
 
                 let plan = state_hotkey.lock().ok().map(|mut lock| {
-                    apply_hotkey_selection(&mut lock, selection);
+                    let now = std::time::Instant::now().max(trigger.triggered_at);
+                    apply_hotkey_selection_at(&mut lock, selection, now);
                     platform::prepare_hotkey_follow(&mut lock, cursor_ctx)
                 });
 
@@ -142,11 +176,19 @@ pub fn run_gui_with_options(
     let state_hotkey_status = Arc::clone(&state);
     let tray_hotkey_status = tray_handle.clone();
     let initial_hotkey = config.selection.hotkey.clone();
+    let hotkey_gen_cb = Arc::clone(&hotkey_gen);
     start_global_hotkey_listener(
         initial_hotkey,
         rx_hotkey,
         move || {
-            let _ = hk_tx.try_send(());
+            let generation = hotkey_gen_cb
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            crate::selection::invalidate_auto_selection_captures();
+            let _ = hk_tx.send(HotkeyTrigger {
+                generation,
+                triggered_at: std::time::Instant::now(),
+            });
         },
         move |ok, message| {
             println!("[Yanxi Hotkey] {message}");
@@ -486,6 +528,18 @@ pub(super) fn show_or_toggle_from_tray(
     }
 }
 
+fn should_apply_hotkey_capture(
+    trigger_gen: u64,
+    latest_gen: u64,
+    capture: &SelectionCapture,
+) -> bool {
+    trigger_gen == latest_gen
+        && !matches!(
+            capture,
+            SelectionCapture::Blocked(SelectionBlockReason::Cancelled)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +567,26 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn hotkey_worker_skips_superseded_or_cancelled_captures() {
+        assert!(should_apply_hotkey_capture(3, 3, &SelectionCapture::Empty));
+        assert!(should_apply_hotkey_capture(
+            3,
+            3,
+            &SelectionCapture::Selected("hello".into())
+        ));
+        assert!(should_apply_hotkey_capture(
+            3,
+            3,
+            &SelectionCapture::Blocked(SelectionBlockReason::ClipboardNonPlainText)
+        ));
+        assert!(!should_apply_hotkey_capture(2, 3, &SelectionCapture::Empty));
+        assert!(!should_apply_hotkey_capture(
+            3,
+            3,
+            &SelectionCapture::Blocked(SelectionBlockReason::Cancelled)
+        ));
     }
 }

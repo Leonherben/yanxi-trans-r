@@ -132,7 +132,7 @@ pub(crate) fn render_settings_view(
                                 );
                             });
                         if mode != lock.selection_mode {
-                            lock.selection_mode = mode;
+                            lock.set_selection_mode(mode);
                             config.selection.set_mode(mode);
                             let _ = config.save();
                             sync_worker_config(lock, config);

@@ -30,13 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    MAX_SELECTION_CHARS, SelectionBlockReason, SelectionCapture, SelectionDedup, SelectionEvent,
-    SelectionListener, sanitize_selection_text,
+    AutoSelectionGate, CaptureGeneration, MAX_SELECTION_CHARS, SelectionBlockReason,
+    SelectionCapture, SelectionDedup, SelectionEvent, SelectionListener, sanitize_selection_text,
 };
 
 #[derive(Clone, Copy)]
 enum TriggerKind {
-    Selection { seq: u64 },
+    Selection { generation: u64 },
     OutsideClick,
 }
 
@@ -52,8 +52,21 @@ static HOOK_LAST_UP_X: AtomicI32 = AtomicI32::new(0);
 static HOOK_LAST_UP_Y: AtomicI32 = AtomicI32::new(0);
 static HOOK_LAST_UP_MS: AtomicU32 = AtomicU32::new(0);
 static HOOK_DBL_CLICK_MS: AtomicU32 = AtomicU32::new(500);
-static HOOK_TRIGGER_SEQ: AtomicU32 = AtomicU32::new(0);
+static GLOBAL_CAPTURE_GEN: CaptureGeneration = CaptureGeneration::new();
 static HOOK_TRIGGER_TX: Mutex<Option<mpsc::SyncSender<TriggerEvent>>> = Mutex::new(None);
+
+pub(crate) fn invalidate_auto_selection_captures() {
+    GLOBAL_CAPTURE_GEN.advance();
+}
+
+fn should_emit_auto_selection(
+    capture_gen: &CaptureGeneration,
+    expected_gen: u64,
+    gate: &AutoSelectionGate,
+    now: Instant,
+) -> bool {
+    capture_gen.is_current(expected_gen) && gate.should_capture_auto_selection(now)
+}
 
 struct ComGuard(bool);
 
@@ -565,6 +578,7 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
             if msg == WM_LBUTTONDOWN {
                 HOOK_DOWN_X.store(info.pt.x, Ordering::Relaxed);
                 HOOK_DOWN_Y.store(info.pt.y, Ordering::Relaxed);
+                GLOBAL_CAPTURE_GEN.advance();
             } else if msg == WM_LBUTTONUP {
                 let up_x = info.pt.x;
                 let up_y = info.pt.y;
@@ -582,24 +596,26 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
                     && (up_x - last_up_x).abs() <= 6
                     && (up_y - last_up_y).abs() <= 6;
 
-                let shift_held = key_is_down(VK_SHIFT);
+                let shift_held = key_is_down(VK_SHIFT)
+                    || key_is_down(VK_LSHIFT)
+                    || key_is_down(VK_RSHIFT);
                 let kind = if is_drag || is_double_click || shift_held {
-                    let seq = HOOK_TRIGGER_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
-                    Some(TriggerKind::Selection { seq })
+                    let generation = GLOBAL_CAPTURE_GEN.advance();
+                    TriggerKind::Selection { generation }
                 } else {
-                    Some(TriggerKind::OutsideClick)
+                    GLOBAL_CAPTURE_GEN.advance();
+                    TriggerKind::OutsideClick
                 };
-                if let Some(kind) = kind {
-                    if let Ok(guard) = HOOK_TRIGGER_TX.try_lock() {
-                        if let Some(tx) = guard.as_ref() {
-                            let _ = tx.try_send(TriggerEvent {
-                                pos: (up_x, up_y),
-                                kind,
-                            });
-                        }
+                if let Ok(guard) = HOOK_TRIGGER_TX.try_lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.try_send(TriggerEvent {
+                            pos: (up_x, up_y),
+                            kind,
+                        });
                     }
                 }
             } else if msg == WM_RBUTTONUP || msg == WM_MBUTTONUP {
+                GLOBAL_CAPTURE_GEN.advance();
                 if let Ok(guard) = HOOK_TRIGGER_TX.try_lock() {
                     if let Some(tx) = guard.as_ref() {
                         let _ = tx.try_send(TriggerEvent {
@@ -618,16 +634,23 @@ pub struct WindowsSelectionListener {
     debounce_ms: u64,
     min_length: usize,
     max_length: usize,
+    auto_selection_gate: Arc<AutoSelectionGate>,
     is_running: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
 }
 
 impl WindowsSelectionListener {
-    pub fn new(debounce_ms: u64, min_length: usize, max_length: usize) -> Self {
+    pub fn new(
+        debounce_ms: u64,
+        min_length: usize,
+        max_length: usize,
+        auto_selection_gate: Arc<AutoSelectionGate>,
+    ) -> Self {
         Self {
             debounce_ms,
             min_length,
             max_length,
+            auto_selection_gate,
             is_running: Arc::new(AtomicBool::new(false)),
             hook_thread_id: Arc::new(AtomicU32::new(0)),
         }
@@ -671,6 +694,7 @@ impl SelectionListener for WindowsSelectionListener {
         }
 
         let is_running_worker = Arc::clone(&self.is_running);
+        let auto_selection_gate = Arc::clone(&self.auto_selection_gate);
         let debounce_ms = self.debounce_ms;
         let min_length = self.min_length;
         let max_length = self.max_length;
@@ -683,14 +707,25 @@ impl SelectionListener for WindowsSelectionListener {
                     if !is_running_worker.load(Ordering::SeqCst) {
                         break;
                     }
-                    let seq = match latest.kind {
+                    let mut latest_gen = match latest.kind {
                         TriggerKind::OutsideClick => {
                             let _ = tx.send(SelectionEvent::OutsideClick { pos: latest.pos });
                             continue;
                         }
-                        TriggerKind::Selection { seq } => seq,
+                        TriggerKind::Selection { generation } => generation,
                     };
-                    let mut latest_seq = seq;
+
+                    // Gate auto-selection BEFORE debounce, UIA, or simulated Ctrl+C so
+                    // Manual mode and hidden Companion mode never inject keys or query UIA.
+                    if !should_emit_auto_selection(
+                        &GLOBAL_CAPTURE_GEN,
+                        latest_gen,
+                        &auto_selection_gate,
+                        Instant::now(),
+                    ) {
+                        continue;
+                    }
+
                     if debounce_ms > 0 {
                         std::thread::sleep(Duration::from_millis(debounce_ms));
                         while let Ok(newer) = trigger_rx.try_recv() {
@@ -698,9 +733,9 @@ impl SelectionListener for WindowsSelectionListener {
                                 TriggerKind::OutsideClick => {
                                     let _ = tx.send(SelectionEvent::OutsideClick { pos: newer.pos });
                                 }
-                                TriggerKind::Selection { seq: new_seq } => {
+                                TriggerKind::Selection { generation } => {
                                     latest = newer;
-                                    latest_seq = new_seq;
+                                    latest_gen = generation;
                                 }
                             }
                         }
@@ -708,7 +743,12 @@ impl SelectionListener for WindowsSelectionListener {
                     if !is_running_worker.load(Ordering::SeqCst) {
                         break;
                     }
-                    if HOOK_TRIGGER_SEQ.load(Ordering::Relaxed) as u64 != latest_seq {
+                    if !should_emit_auto_selection(
+                        &GLOBAL_CAPTURE_GEN,
+                        latest_gen,
+                        &auto_selection_gate,
+                        Instant::now(),
+                    ) {
                         continue;
                     }
 
@@ -726,8 +766,29 @@ impl SelectionListener for WindowsSelectionListener {
                         continue;
                     }
 
-                    let text = read_uia_selection()
-                        .or_else(|| read_via_clipboard_fallback(false, &|| false).into_selected());
+                    let text = match read_uia_selection() {
+                        Some(raw) => Some(raw),
+                        None => {
+                            if !should_emit_auto_selection(
+                                &GLOBAL_CAPTURE_GEN,
+                                latest_gen,
+                                &auto_selection_gate,
+                                Instant::now(),
+                            ) {
+                                continue;
+                            }
+                            let is_cancelled = || !GLOBAL_CAPTURE_GEN.is_current(latest_gen);
+                            read_via_clipboard_fallback(false, &is_cancelled).into_selected()
+                        }
+                    };
+                    if !should_emit_auto_selection(
+                        &GLOBAL_CAPTURE_GEN,
+                        latest_gen,
+                        &auto_selection_gate,
+                        Instant::now(),
+                    ) {
+                        continue;
+                    }
                     if let Some(raw) = text {
                         if let Some(clean) = sanitize_selection_text(&raw, min_length, max_length) {
                             if dedup.accept(&clean, Instant::now()) {
@@ -858,5 +919,30 @@ mod tests {
             plan_clipboard_restore(PreviousClipboard::Empty, 42, 43),
             RestoreAction::SkipConcurrentChange
         );
+    }
+
+    #[test]
+    fn stale_capture_or_disallowed_mode_discards_auto_selection_emission() {
+        use crate::config::SelectionMode;
+
+        let capture_gen = CaptureGeneration::new();
+        let gate = AutoSelectionGate::new(SelectionMode::Automatic, false, false);
+        let now = Instant::now();
+
+        let g1 = capture_gen.advance();
+        assert!(should_emit_auto_selection(&capture_gen, g1, &gate, now));
+
+        // Outside click / new selection / hotkey advances generation -> g1 discarded.
+        let g2 = capture_gen.advance();
+        assert!(!should_emit_auto_selection(&capture_gen, g1, &gate, now));
+        assert!(should_emit_auto_selection(&capture_gen, g2, &gate, now));
+
+        // Switching to Manual or hidden Companion blocks emission even for current gen.
+        gate.set_mode(SelectionMode::Manual);
+        assert!(!should_emit_auto_selection(&capture_gen, g2, &gate, now));
+        gate.set_mode(SelectionMode::Companion);
+        assert!(!should_emit_auto_selection(&capture_gen, g2, &gate, now));
+        gate.set_visible(true);
+        assert!(should_emit_auto_selection(&capture_gen, g2, &gate, now));
     }
 }
