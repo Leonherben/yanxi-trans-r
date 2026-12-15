@@ -373,7 +373,7 @@ impl AppConfig {
             file.sync_all()?;
             drop(file);
             ensure_unix_0600(&tmp_path)?;
-            fs::rename(&tmp_path, path)?;
+            replace_file_atomically(&tmp_path, path)?;
             Ok(())
         })();
 
@@ -599,6 +599,39 @@ mod ui_compatibility_tests {
         assert_eq!(fs::read(&path).unwrap(), raw_bad_utf8);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn replace_file_atomically(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::PCWSTR;
+
+        let src_wide: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = dest_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: both buffers are NUL-terminated UTF-16 paths valid for the duration of the call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, dest_path)
     }
 }
 

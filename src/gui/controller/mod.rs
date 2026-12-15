@@ -552,7 +552,7 @@ pub(crate) async fn handle_worker_events(
                         );
                     }
                     GuiCommand::ExportFavorites { format } => {
-                        let favorites = cache.list_history(true, "", 1000);
+                        let favorites = cache.list_all_favorites();
                         let state_task = Arc::clone(&state);
                         tokio::spawn(async move {
                             let feedback = tokio::task::spawn_blocking(move || {
@@ -590,7 +590,7 @@ pub(crate) async fn handle_worker_events(
                         });
                     }
                     GuiCommand::CopyFavoritesMarkdown => {
-                        let favorites = cache.list_history(true, "", 1000);
+                        let favorites = cache.list_all_favorites();
                         let state_task = Arc::clone(&state);
                         tokio::spawn(async move {
                             let feedback = tokio::task::spawn_blocking(move || {

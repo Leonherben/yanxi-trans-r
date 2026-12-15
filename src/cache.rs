@@ -717,6 +717,42 @@ impl SQLiteCache {
         }
     }
 
+    pub fn list_all_favorites(&self) -> Vec<HistoryEntry> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        self.flush_pending_touches_locked(&conn);
+        let sql = "SELECT hash_key, original_text, translated_text, source_lang, target_lang, provider, latency_ms, is_favorite, COALESCE(last_accessed_at, ''), COALESCE(access_count, 1), COALESCE(preset, 'translate'), phonetic, detected_lang
+             FROM translation_cache
+             WHERE is_favorite = 1
+             ORDER BY last_accessed_at DESC, rowid DESC";
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            let fav: i64 = row.get(7)?;
+            let preset_raw: String = row.get(10)?;
+            Ok(HistoryEntry {
+                hash_key: row.get(0)?,
+                original_text: row.get(1)?,
+                translated_text: row.get(2)?,
+                source_lang: row.get(3)?,
+                target_lang: row.get(4)?,
+                provider: row.get(5)?,
+                latency_ms: row.get(6)?,
+                is_favorite: fav != 0,
+                last_accessed_at: row.get(8)?,
+                access_count: row.get(9)?,
+                preset: PromptPreset::from_key(&preset_raw),
+                phonetic: row.get(11)?,
+                detected_lang: row.get(12)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
     pub fn is_favorite(&self, hash_key: &str) -> bool {
         let Ok(conn) = self.conn.lock() else {
             return false;
@@ -1240,5 +1276,18 @@ mod tests {
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn list_all_favorites_returns_more_than_1000_entries() {
+        let cache = SQLiteCache::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        for i in 0..1005 {
+            let text = format!("fav-word-{i}");
+            let res = sample_result(&text, &format!("收藏-{i}"));
+            let hash = cache.put(&res).unwrap();
+            assert!(cache.toggle_favorite(&hash).unwrap());
+        }
+        let all_favs = cache.list_all_favorites();
+        assert_eq!(all_favs.len(), 1005);
     }
 }

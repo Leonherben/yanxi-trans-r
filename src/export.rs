@@ -135,18 +135,49 @@ pub fn export_favorites_to_dir(
     format: ExportFormat,
     dir: &Path,
 ) -> Result<PathBuf, String> {
+    let stamp = format_utc_timestamp(SystemTime::now());
+    export_favorites_to_dir_with_stamp(entries, format, dir, &stamp)
+}
+
+pub(crate) fn export_favorites_to_dir_with_stamp(
+    entries: &[HistoryEntry],
+    format: ExportFormat,
+    dir: &Path,
+    stamp: &str,
+) -> Result<PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+
     if entries.is_empty() {
         return Err("暂无可导出的收藏记录".into());
     }
     fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    let stamp = format_utc_timestamp(SystemTime::now());
-    let path = dir.join(format!("yanxi-favorites-{stamp}.{}", format.extension()));
     let content = match format {
         ExportFormat::Markdown => format_favorites_markdown(entries),
         ExportFormat::Csv => format_favorites_csv(entries),
     };
-    fs::write(&path, content).map_err(|e| format!("写入导出文件失败: {e}"))?;
-    Ok(path)
+    let ext = format.extension();
+    for suffix in 0usize..10_000 {
+        let filename = if suffix == 0 {
+            format!("yanxi-favorites-{stamp}.{ext}")
+        } else {
+            format!("yanxi-favorites-{stamp}_{suffix}.{ext}")
+        };
+        let path = dir.join(filename);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())
+                    .map_err(|e| format!("写入导出文件失败: {e}"))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("写入导出文件失败: {e}")),
+        }
+    }
+    Err("导出文件名冲突次数过多".into())
 }
 
 #[cfg(test)]
@@ -236,6 +267,28 @@ mod tests {
         assert!(csv_path.is_file());
         let csv_bytes = fs::read(&csv_path).unwrap();
         assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_second_exports_use_collision_suffixes_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("yanxi_export_collision_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let entries = sample_favorites();
+        let stamp = "20261215-120000";
+
+        let p0 = export_favorites_to_dir_with_stamp(&entries, ExportFormat::Markdown, &dir, stamp)
+            .unwrap();
+        let p1 = export_favorites_to_dir_with_stamp(&entries, ExportFormat::Markdown, &dir, stamp)
+            .unwrap();
+        let p2 = export_favorites_to_dir_with_stamp(&entries, ExportFormat::Markdown, &dir, stamp)
+            .unwrap();
+
+        assert_eq!(p0.file_name().unwrap(), "yanxi-favorites-20261215-120000.md");
+        assert_eq!(p1.file_name().unwrap(), "yanxi-favorites-20261215-120000_1.md");
+        assert_eq!(p2.file_name().unwrap(), "yanxi-favorites-20261215-120000_2.md");
+        assert!(p0.exists() && p1.exists() && p2.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

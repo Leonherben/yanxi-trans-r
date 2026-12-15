@@ -1,21 +1,23 @@
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn escape_desktop_exec_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
+fn quote_desktop_exec_arg(arg: &str) -> String {
+    // Escape Exec field-code markers (`%` -> `%%`) before argument quoting.
+    let field_escaped = arg.replace('%', "%%");
+    let needs_quotes = field_escaped.is_empty()
+        || field_escaped.chars().any(|c| {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#' | '(' | ')'
+                    '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#' | '(' | ')' | '='
                 )
         });
     if !needs_quotes {
-        return arg.to_owned();
+        return field_escaped;
     }
-    let mut out = String::with_capacity(arg.len() + 4);
+    let mut out = String::with_capacity(field_escaped.len() + 4);
     out.push('"');
-    for ch in arg.chars() {
+    for ch in field_escaped.chars() {
         match ch {
             '"' | '`' | '$' | '\\' => {
                 out.push('\\');
@@ -26,6 +28,26 @@ pub(crate) fn escape_desktop_exec_arg(arg: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn escape_desktop_string_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn escape_desktop_exec_arg(arg: &str) -> String {
+    escape_desktop_string_value(&quote_desktop_exec_arg(arg))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -241,8 +263,21 @@ mod tests {
         let entry = format_desktop_entry(&exe);
         assert!(entry.contains("Type=Application"));
         assert!(entry.contains("Name=言蹊翻译"));
-        assert!(entry.contains(r#"Exec="/opt/My Apps/yanxi\"bin" --hidden"#));
+        assert!(entry.contains(r#"Exec="/opt/My Apps/yanxi\\"bin" --hidden"#));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn escapes_desktop_exec_two_layer_field_codes_backslashes_and_quotes() {
+        assert_eq!(escape_desktop_exec_arg("/usr/bin/yanxi"), "/usr/bin/yanxi");
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/100%dir/yanxi %f"),
+            r#""/opt/100%%dir/yanxi %%f""#
+        );
+        assert_eq!(
+            escape_desktop_exec_arg(r#"/tmp/a\b"c$d/yanxi"#),
+            r#""/tmp/a\\\\b\\"c\\$d/yanxi""#
+        );
     }
 
     #[test]
